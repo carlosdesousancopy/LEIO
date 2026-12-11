@@ -2,6 +2,7 @@
 
 Leitor pessoal de livros em voz alta para o iPhone (app web instalável).
 
+- Vozes naturais leves (Piper) nos cinco idiomas: tocam com a tela bloqueada e até 3×. Só as versões leves, que funcionaram no iPhone; as de alta qualidade ficaram de fora.
 - Abre **PDF**, **EPUB** e **TXT**.
 - Lê em voz alta com destaque da frase e da palavra, em **português (Brasil)**, **espanhol (Espanha)**, **inglês (EUA)**, **francês (França)** e **italiano**.
 - Reconhece sozinho o idioma do livro pelo texto e usa uma voz desse idioma.

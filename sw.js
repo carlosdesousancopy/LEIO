@@ -1,8 +1,10 @@
 // Guarda o app no aparelho para funcionar sem internet.
-const VERSION = 'leio-v5';
-const KEEP = [VERSION, 'leio-voices-v1']; // vozes naturais já baixadas ficam guardadas para uma próxima versão
+const VERSION = 'leio-v6';
+const BIG = 'leio-big-v1';        // motor das vozes naturais (baixado na primeira vez que é usado)
+const KEEP = [VERSION, BIG, 'leio-voices-v1']; // vozes naturais já baixadas ficam guardadas
 const ASSETS = [
   './', './index.html', './styles.css', './app.js', './i18n.js', './parsers.js', './db.js', './lang.js', './pronounce.js',
+  './neural.js', './tts-worker.js', './voices-piper.json',
   './manifest.webmanifest', './icons/icon.svg', './icons/icon-180.png', './icons/icon-192.png', './icons/icon-512.png', './icons/icon-maskable-512.png',
   './vendor/pdf.min.js', './vendor/pdf.worker.min.js', './vendor/jszip.min.js',
 ];
@@ -13,14 +15,18 @@ self.addEventListener('install', (e) => {
 });
 
 self.addEventListener('activate', (e) => {
-  e.waitUntil(caches.keys().then((keys) => Promise.all(keys.filter((k) => !KEEP.includes(k)).map((k) => caches.delete(k)))).then(() => self.clients.claim()));
+  // apaga só os guardados antigos do Leio principal; os do Leio Teste ("leiot-") ficam
+  e.waitUntil(caches.keys().then((keys) => Promise.all(keys.filter((k) => k.startsWith('leio-') && !KEEP.includes(k)).map((k) => caches.delete(k)))).then(() => self.clients.claim()));
 });
 
 self.addEventListener('fetch', (e) => {
   const req = e.request;
-  if (req.method !== 'GET' || new URL(req.url).origin !== self.location.origin) return;
+  const url = new URL(req.url);
+  if (req.method !== 'GET' || url.origin !== self.location.origin) return;
+  if (url.pathname.includes('/teste/')) return; // o Leio Teste tem o próprio guardador
+  const big = /\/vendor\/(ort|piper)\//.test(url.pathname);
   e.respondWith((async () => {
-    const cache = await caches.open(VERSION);
+    const cache = await caches.open(big ? BIG : VERSION);
     const hit = await cache.match(req, { ignoreSearch: true });
     if (hit) return hit;
     try {

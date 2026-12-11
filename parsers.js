@@ -46,6 +46,9 @@ export async function parsePdf(data, pdfjsLib, name, onProgress = () => {}) {
     if (p % 3 === 0 || p === doc.numPages) onProgress(p / doc.numPages);
   }
   const body = median(sizes) || 10;
+  // páginas quase sem texto (provavelmente escaneadas)
+  const emptyPages = pages.filter((lines) => lines.reduce((n, l) => n + l.text.trim().length, 0) < 25).length;
+  const scanRatio = pages.length ? emptyPages / pages.length : 0;
   stripRunningHeaders(pages);
 
   const blocks = [];
@@ -99,7 +102,7 @@ export async function parsePdf(data, pdfjsLib, name, onProgress = () => {}) {
   });
   pushOpen();
 
-  if (blocks.reduce((n, b) => n + b.x.length, 0) < 40) { const e = new Error('noText'); e.code = 'noText'; throw e; }
+  if (blocks.reduce((n, b) => n + b.x.length, 0) < 40) { await doc.destroy(); const e = new Error('noText'); e.code = 'noText'; throw e; }
 
   // Sumário: marcadores do PDF, ou páginas.
   let toc = [];
@@ -124,7 +127,7 @@ export async function parsePdf(data, pdfjsLib, name, onProgress = () => {}) {
   const title = clean(info.Title || '') || name.replace(/\.[^.]+$/, '');
   const lang = pickBookLang(info.Language, blocks);
   await doc.destroy();
-  return { title, author: clean(info.Author || ''), blocks, toc, lang };
+  return { title, author: clean(info.Author || ''), blocks, toc, lang, scanRatio };
 }
 
 function linesFromItems(items) {
