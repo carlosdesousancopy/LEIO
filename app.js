@@ -2,6 +2,7 @@ import * as pdfjsLib from './vendor/pdf.min.js';
 import { LANGS, SAMPLES, t, setUiLang, getUiLang } from './i18n.js';
 import { parsePdf, parseEpub, parseTxt } from './parsers.js';
 import * as db from './db.js';
+import * as neural from './neural.js';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL('./vendor/pdf.worker.min.js', import.meta.url).href;
 
@@ -9,7 +10,8 @@ const $ = (s) => document.querySelector(s);
 const synth = window.speechSynthesis;
 const CHARS_PER_SEC = 14.5; // ritmo médio de leitura a 1×
 const AHEAD = 3; // frases enfileiradas à frente, para a voz não parar entre elas
-const RATES = [0.75, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2];
+const RATES = [0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3];
+const MAX_RATE = 3;
 
 // ---------- Preferências ----------
 const prefs = Object.assign({ ui: 'pt-BR', rate: 1, size: 20, theme: 'light', font: 'serif', voices: {} }, safeJSON(localStorage.getItem('leio:prefs')));
@@ -61,6 +63,7 @@ function currentVoice(lang = bookLang()) {
   return list.find(v => v.voiceURI === want) || list.find(v => v.name === want) || list[0] || null;
 }
 const bookLang = () => S.meta?.lang || 'pt-BR';
+const neuralId = (lang = bookLang()) => (neural.parseId(prefs.voices[lang]) ? prefs.voices[lang] : null);
 
 // ---------- Frases ----------
 function splitSentences(text, lang) {
@@ -120,7 +123,7 @@ function makeUtterance(p, g) {
   const v = currentVoice();
   if (v) u.voice = v;
   u.lang = v?.lang || bookLang();
-  u.rate = prefs.rate;
+  u.rate = Math.min(prefs.rate, 2); // as vozes do iPhone não passam de 2×
   u.pitch = 1;
   u.onstart = () => { if (g !== S.gen) return; S.errors = 0; if (S.b !== p.b || S.s !== p.s) { S.b = p.b; S.s = p.s; highlight(); savePosSoon(); } };
   u.onboundary = (e) => { if (g !== S.gen || e.name === 'sentence') return; if (S.b === p.b && S.s === p.s) markWord(e.charIndex, e.charLength); };
@@ -169,32 +172,217 @@ function startSpeaking() {
   if (synth.speaking || synth.pending) { synth.cancel(); setTimeout(go, 90); } else go();
 }
 function play() {
+  if (neuralId()) { playNeural(); return; }
   if (!synth) { toast(t('noVoice')); return; }
   if (!currentVoice() && voices.length) toast(t('noVoice'));
   S.playing = true; updatePlayBtn(); S.userScrollAt = 0;
-  startSpeaking(); requestWake();
+  startSpeaking(); requestWake(); setMediaSession();
+  if (!localStorage.getItem('leio:lockTip')) { localStorage.setItem('leio:lockTip', '1'); toast(t('lockTip')); }
 }
 function pause() {
   S.playing = false; S.gen++; S.q = []; S.tail = null;
   if (synth) synth.cancel();
+  N.audio.pause();
   updatePlayBtn(); releaseWake(); savePos();
   if (S.curSpan) S.curSpan.textContent = segs(S.b)[S.s];
+  if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused';
 }
 function jump(b, s, { scroll = true } = {}) {
   S.b = Math.max(0, Math.min(b, S.blocks.length - 1));
   S.s = Math.max(0, Math.min(s, segs(S.b).length - 1));
   if (scroll) S.userScrollAt = 0;
-  if (S.playing) startSpeaking(); else highlight();
+  N.valid = false;
+  if (S.playing) (neuralId() ? startNeural() : startSpeaking()); else highlight();
   savePosSoon();
 }
-function restartIfPlaying() { if (S.playing) startSpeaking(); }
+// Recomeça do ponto atual (troca de voz ou de idioma).
+function restartIfPlaying() { N.valid = false; if (!S.playing) return; if (neuralId()) startNeural(); else { N.audio.pause(); startSpeaking(); } }
+// Velocidade: a voz natural muda na hora; a do iPhone precisa recomeçar a frase.
+function applyRate() {
+  N.audio.defaultPlaybackRate = prefs.rate; N.audio.playbackRate = N.waiting ? 1 : prefs.rate;
+  if (S.playing && !neuralId()) startSpeaking();
+}
 
-// Mantém a tela acesa enquanto lê (o iPhone pausa a voz com a tela bloqueada).
+// ---------- Vozes naturais: tocam com a tela bloqueada ----------
+const N = {
+  audio: document.getElementById('np'), gen: 0, chunks: [], cur: null, prod: null, producing: false,
+  waiting: false, valid: false, voice: null, first: true, lastMark: null, switching: false,
+};
+N.audio.preservesPitch = true; N.audio.webkitPreservesPitch = true; N.audio.mozPreservesPitch = true;
+const FIRST_CHARS = 140, CHUNK_CHARS = 650, AHEAD_SEC = 900;
+
+async function playNeural() {
+  S.playing = true; updatePlayBtn(); S.userScrollAt = 0; releaseWake();
+  setMediaSession();
+  if (N.valid && (N.cur || N.waiting)) {
+    if (N.waiting) holdSilence(); else N.audio.play().catch(() => {});
+    produce(N.gen);
+    if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing';
+    return;
+  }
+  startNeural();
+}
+function holdSilence() {
+  N.waiting = true;
+  N.switching = true;
+  N.audio.loop = true; N.audio.src = neural.silence(); N.audio.playbackRate = 1;
+  N.audio.play().catch(() => {});
+}
+function clearChunks() {
+  if (N.cur) URL.revokeObjectURL(N.cur.url);
+  for (const c of N.chunks) URL.revokeObjectURL(c.url);
+  N.chunks = []; N.cur = null;
+}
+async function startNeural() {
+  const g = ++N.gen;
+  S.gen++; if (synth?.speaking) synth.cancel();
+  clearChunks();
+  N.prod = { b: S.b, s: S.s }; N.first = true; N.valid = true; N.lastMark = null;
+  holdSilence(); // precisa acontecer ainda dentro do toque, senão o iPhone bloqueia o áudio
+  highlight();
+  try {
+    const v = await neural.voiceById(neuralId());
+    if (!v || !(await neural.isDownloaded(v))) throw Object.assign(new Error('missing'), { code: 'missing' });
+    if (g !== N.gen) return;
+    N.voice = v;
+  } catch (e) {
+    if (g !== N.gen) return;
+    pause(); toast(t(e.code === 'missing' ? 'voiceMissing' : 'voiceError')); return;
+  }
+  const slow = setTimeout(() => { if (g === N.gen && N.waiting && S.playing) toast(t('preparingVoice')); }, 900);
+  produce(g).finally(() => clearTimeout(slow));
+}
+function bufferedSec() {
+  let s = N.chunks.reduce((a, c) => a + c.dur, 0);
+  if (N.cur) s += Math.max(0, N.cur.dur - N.audio.currentTime);
+  return s / Math.max(prefs.rate, 0.5);
+}
+// Gera os próximos trechos de áudio à frente da leitura.
+async function produce(g) {
+  if (N.producing === g) return;
+  N.producing = g;
+  try {
+    while (g === N.gen && S.playing && N.prod && bufferedSec() < AHEAD_SEC) {
+      const pos = [];
+      let chars = 0;
+      const limit = N.first ? FIRST_CHARS : CHUNK_CHARS;
+      while (N.prod && (chars < limit || !pos.length) && pos.length < 16) {
+        const p = N.prod;
+        const txt = segs(p.b)[p.s];
+        N.prod = nextPos(p);
+        if (!speakable(txt)) continue;
+        pos.push(p); chars += txt.length;
+        if (N.first) break;
+        if (N.prod && N.prod.b !== p.b && chars > limit * 0.5) break; // fecha o trecho no fim do parágrafo
+      }
+      N.first = false;
+      if (!pos.length) break;
+      const texts = pos.map((p) => prepareForSpeech(segs(p.b)[p.s]).trim());
+      const r = await neural.synth(N.voice, texts);
+      if (g !== N.gen) return;
+      const sr = r.sampleRate;
+      const parts = [], marks = [];
+      let tsec = 0;
+      pos.forEach((p, k) => {
+        const pcm = r.pcms[k] || new Float32Array(0);
+        const t0 = tsec;
+        parts.push(pcm); tsec += pcm.length / sr;
+        marks.push({ b: p.b, s: p.s, t0, t1: tsec });
+        const nb = k + 1 < pos.length ? pos[k + 1].b : (N.prod ? N.prod.b : -1);
+        const gap = nb !== p.b ? (S.blocks[p.b].t === 'h' ? 0.7 : 0.45) : 0.12;
+        const z = new Float32Array(Math.round(gap * sr));
+        parts.push(z); tsec += gap;
+      });
+      const url = URL.createObjectURL(neural.toWav(parts, sr));
+      N.chunks.push({ url, marks, dur: tsec });
+      if (N.waiting) nextChunk();
+    }
+  } catch (e) {
+    console.error(e);
+    if (g === N.gen) { pause(); toast(t('voiceError')); }
+  } finally {
+    if (N.producing === g) N.producing = null;
+    if (g !== N.gen && S.playing && N.valid && neuralId()) produce(N.gen);
+  }
+}
+function nextChunk() {
+  if (N.cur) { URL.revokeObjectURL(N.cur.url); N.cur = null; }
+  const c = N.chunks.shift();
+  if (!c) {
+    if (!N.prod && !N.producing) { // fim do livro
+      N.valid = false; S.playing = false; N.audio.pause(); updatePlayBtn(); savePos(); toast(t('done'));
+      return;
+    }
+    holdSilence(); produce(N.gen); return;
+  }
+  N.cur = c; N.waiting = false;
+  N.audio.loop = false;
+  N.switching = true;
+  N.audio.src = c.url;
+  N.audio.defaultPlaybackRate = prefs.rate; N.audio.playbackRate = prefs.rate;
+  N.audio.play().catch((e) => console.warn(e));
+  produce(N.gen);
+  if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing';
+}
+N.audio.addEventListener('ended', () => { if (S.playing && !N.waiting) nextChunk(); });
+N.audio.addEventListener('timeupdate', () => tickNeural());
+N.audio.addEventListener('playing', () => { N.switching = false; });
+N.audio.addEventListener('pause', () => {
+  // pausa vinda de fora (fone tirado, ligação, botão da tela bloqueada)
+  if (S.playing && neuralId() && !N.audio.ended && !N.switching && N.audio.src && document.visibilityState === 'hidden') { S.playing = false; updatePlayBtn(); savePos(); }
+});
+function tickNeural() {
+  if (!N.cur || N.waiting) return;
+  const tnow = N.audio.currentTime;
+  const ms = N.cur.marks;
+  let m = ms[0];
+  for (const x of ms) { if (x.t0 <= tnow + 0.05) m = x; else break; }
+  if (!m) return;
+  if (S.b !== m.b || S.s !== m.s) { S.b = m.b; S.s = m.s; savePosSoon(); if (document.visibilityState === 'visible') highlight(); }
+  if (document.visibilityState !== 'visible') return;
+  // destaque aproximado da palavra (proporcional ao tempo da frase)
+  const raw = segs(m.b)[m.s];
+  const frac = (tnow - m.t0) / Math.max(m.t1 - m.t0, 0.01);
+  if (frac < 0 || frac > 1) return;
+  const body = raw.trim();
+  let ci = Math.floor(frac * body.length);
+  while (ci > 0 && /[\p{L}\p{N}]/u.test(body[ci - 1])) ci--;
+  const key = m.b + ':' + m.s + ':' + ci;
+  if (key === N.lastMark) return;
+  N.lastMark = key;
+  markWord(ci, 0);
+}
+(function frame() { if (S.playing && neuralId() && document.visibilityState === 'visible') tickNeural(); requestAnimationFrame(frame); })();
+
+// Controles da tela bloqueada, do fone e do carro.
+function setMediaSession() {
+  if (!('mediaSession' in navigator) || !S.meta) return;
+  try {
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: S.meta.title, artist: S.meta.author || 'Leio', album: currentSection()?.label || 'Leio',
+      artwork: [{ src: new URL('icons/icon-512.png', location.href).href, sizes: '512x512', type: 'image/png' }],
+    });
+    const ms = navigator.mediaSession;
+    const prev = () => { const p = prevPos({ b: S.b, s: S.s }); jump(p.b, p.s); };
+    const next = () => { const p = nextPos({ b: S.b, s: S.s }); if (p) jump(p.b, p.s); };
+    ms.setActionHandler('play', () => play());
+    ms.setActionHandler('pause', () => pause());
+    ms.setActionHandler('previoustrack', prev);
+    ms.setActionHandler('nexttrack', next);
+    try { ms.setActionHandler('seekbackward', prev); ms.setActionHandler('seekforward', next); } catch {}
+    try { ms.setActionHandler('stop', () => pause()); } catch {}
+    ms.playbackState = 'playing';
+  } catch (e) { console.warn(e); }
+}
+
+// Mantém a tela acesa enquanto lê com a voz do iPhone (ela para com a tela bloqueada).
 async function requestWake() { try { if ('wakeLock' in navigator && !S.wake) { S.wake = await navigator.wakeLock.request('screen'); S.wake.addEventListener('release', () => { S.wake = null; }); } } catch { S.wake = null; } }
 function releaseWake() { try { S.wake?.release(); } catch {} S.wake = null; }
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden') { savePos(); return; }
-  if (S.playing) { requestWake(); setTimeout(() => { if (S.playing && !synth.speaking) startSpeaking(); }, 400); }
+  if (!S.playing) return;
+  if (neuralId()) { highlight(); return; }
+  requestWake(); setTimeout(() => { if (S.playing && !synth.speaking) startSpeaking(); }, 400);
 });
 window.addEventListener('pagehide', () => savePos());
 
@@ -466,7 +654,27 @@ async function importFile(file) {
   try {
     let book;
     const onProgress = (f) => busy(true, null, f);
-    if (type === 'pdf') book = await parsePdf(new Uint8Array(await file.arrayBuffer()), pdfjsLib, file.name, onProgress);
+    if (type === 'pdf') {
+      const buf = await file.arrayBuffer();
+      let parsed = null, scanned = false;
+      try { parsed = await parsePdf(new Uint8Array(buf.slice(0)), pdfjsLib, file.name, onProgress); scanned = parsed.scanRatio > 0.5; }
+      catch (e) { if (e.code === 'noText') scanned = true; else throw e; }
+      if (scanned) {
+        busy(false);
+        const lang = await askScanLang(file.name, parsed?.lang || getUiLang());
+        if (!lang) { if (!parsed) return; book = parsed; }
+        else {
+          let stop = false;
+          busy(true, `${t('ocrPage')}\n${file.name}`, 0, () => { stop = true; });
+          requestWake();
+          const { ocrPdf } = await import('./ocr.js');
+          book = await ocrPdf(new Uint8Array(buf.slice(0)), pdfjsLib, lang, file.name,
+            (f, p, n) => busy(true, `${t('ocrPage')} ${p}/${n}\n${file.name}`, f, () => { stop = true; }), () => stop);
+          if (stop) return;
+          if (!book.blocks.length) throw Object.assign(new Error('ocrEmpty'), { code: 'ocrEmpty' });
+        }
+      } else book = parsed;
+    }
     else if (type === 'epub') book = await parseEpub(await file.arrayBuffer(), window.JSZip, DOMParser, file.name, onProgress);
     else book = parseTxt(await file.text(), file.name);
     if (!book.blocks.length) throw Object.assign(new Error('noText'), { code: 'noText' });
@@ -478,8 +686,8 @@ async function importFile(file) {
     navigator.storage?.persist?.();
   } catch (err) {
     console.error(err);
-    toast(err.code === 'noText' ? t('noText') : `${t('importError')} (${file.name})`);
-  } finally { busy(false); }
+    toast(err.code === 'noText' ? t('noText') : err.code === 'ocrEmpty' ? t('ocrEmpty') : `${t('importError')} (${file.name})`);
+  } finally { busy(false); if (!S.playing) releaseWake(); }
 }
 async function shrinkCover(blob) {
   try {
@@ -499,7 +707,33 @@ function openSheet(title, build) {
   build(body);
   $('#sheet').hidden = false;
 }
-function closeSheet() { $('#sheet').hidden = true; $('#sheetBody').replaceChildren(); }
+let sheetDone = null; // quem espera a resposta de um painel
+function closeSheet() { $('#sheet').hidden = true; $('#sheetBody').replaceChildren(); const d = sheetDone; sheetDone = null; d?.(null); }
+// Pergunta o idioma de um PDF escaneado antes de ler as páginas.
+function askScanLang(name, guess) {
+  return new Promise((resolve) => {
+    let pick = LANGS.some((l) => l.code === guess) ? guess : getUiLang();
+    openSheet(t('scannedTitle'), (body) => {
+      const p = document.createElement('p'); p.textContent = t('scannedAsk'); p.style.lineHeight = '1.45';
+      const nm = document.createElement('p'); nm.className = 'hint'; nm.textContent = name;
+      const grid = document.createElement('div'); grid.className = 'lang-pick';
+      for (const l of LANGS) {
+        const b = document.createElement('button'); b.textContent = l.name; if (l.code === pick) b.className = 'on';
+        b.onclick = () => { pick = l.code; grid.querySelectorAll('button').forEach((x) => x.classList.remove('on')); b.classList.add('on'); };
+        grid.append(b);
+      }
+      const note = document.createElement('p'); note.className = 'hint'; note.textContent = t('ocrNote');
+      const row = document.createElement('div'); row.className = 'row-between';
+      const no = document.createElement('button'); no.className = 'btn ghost'; no.textContent = t('cancel');
+      const go = document.createElement('button'); go.className = 'btn'; go.textContent = t('ocrRun');
+      no.onclick = () => closeSheet();
+      go.onclick = () => { sheetDone = null; closeSheet(); resolve(pick); };
+      row.append(no, go);
+      body.append(p, nm, grid, note, row);
+    });
+    sheetDone = resolve;
+  });
+}
 $('#sheetClose').onclick = closeSheet;
 $('.sheet-backdrop').onclick = closeSheet;
 
@@ -520,23 +754,124 @@ function segButtons(options, value, onPick) {
   return wrap;
 }
 
-function fillVoiceSelect() {
+async function fillVoiceSelect() {
   const sel = $('#voiceSel');
   if (!sel) return;
   const lang = sel.dataset.lang;
   const list = voicesFor(lang);
-  const cur = currentVoice(lang);
+  let nat = [];
+  try { nat = await neural.voicesForLang(lang); } catch {}
+  const have = [];
+  for (const v of nat) if (await neural.isDownloaded(v)) have.push(v);
+  if ($('#voiceSel') !== sel || sel.dataset.lang !== lang) return;
+  const want = prefs.voices[lang];
+  const curSys = currentVoice(lang);
   sel.replaceChildren();
-  if (!list.length) { sel.append(new Option(t('noVoice'), '')); sel.disabled = true; }
-  else {
-    sel.disabled = false;
+  if (have.length) {
+    const g = document.createElement('optgroup'); g.label = t('naturalGroup');
+    for (const v of have) g.append(new Option(`${v.label} · ${qualName(v.quality)}`, v.id, false, v.id === want));
+    sel.append(g);
+  }
+  if (list.length) {
+    const g = document.createElement('optgroup'); g.label = t('systemGroup');
     for (const v of list) {
       const q = qualityLabel(v);
-      sel.append(new Option(`${v.name}${q ? ' · ' + q : ''} (${v.lang.replace('_', '-')})`, v.voiceURI, false, v === cur));
+      g.append(new Option(`${v.name}${q ? ' · ' + q : ''} (${v.lang.replace('_', '-')})`, v.voiceURI, false, !neural.parseId(want) && v === curSys));
     }
+    sel.append(g);
   }
+  if (neural.parseId(want) && !have.some((v) => v.id === want)) { delete prefs.voices[lang]; savePrefs(); }
+  sel.disabled = !sel.options.length;
+  if (!sel.options.length) sel.append(new Option(t('noVoice'), ''));
   const c = $('#voiceCount');
-  if (c) c.textContent = `${list.filter(v => vlang(v) === lang.toLowerCase()).length} ${t('voicesCount')} (${lang})`;
+  if (c) c.textContent = `${have.length + list.filter(v => vlang(v) === lang.toLowerCase()).length} ${t('voicesCount')} (${lang})`;
+  renderNaturalList(lang, nat, have);
+}
+const qualName = (q) => ({ high: t('qHigh'), medium: t('qMedium'), low: t('qLow'), x_low: t('qLow') })[q] || q;
+const mb = (n) => `${Math.round(n / 1e6)} MB`;
+const downloading = new Map(); // chave do modelo -> fração baixada
+
+function renderNaturalList(lang, nat, have) {
+  natMemo.set(lang, [nat, have]);
+  const box = $('#natList');
+  if (!box) return;
+  box.replaceChildren();
+  if (!nat.length) { const p = document.createElement('p'); p.className = 'hint'; p.textContent = t('needsNet'); box.append(p); return; }
+  const haveIds = new Set(have.map((v) => v.id));
+  for (const v of nat) {
+    const row = document.createElement('div'); row.className = 'nat-row';
+    const info = document.createElement('div'); info.className = 'nat-info';
+    const nm = document.createElement('b'); nm.textContent = v.label;
+    const sub = document.createElement('small'); sub.textContent = `${qualName(v.quality)} · ${mb(v.size)}`;
+    info.append(nm, sub);
+    const act = document.createElement('div'); act.className = 'nat-act';
+    const busyFrac = downloading.get(v.key);
+    if (busyFrac != null) {
+      const sp = document.createElement('span'); sp.className = 'nat-prog'; sp.textContent = `${Math.round(busyFrac * 100)}%`; act.append(sp);
+    } else if (haveIds.has(v.id)) {
+      const use = document.createElement('button'); use.className = 'btn small' + (prefs.voices[lang] === v.id ? ' on' : '');
+      use.textContent = prefs.voices[lang] === v.id ? t('inUse') : t('use');
+      use.onclick = () => { prefs.voices[lang] = v.id; savePrefs(); fillVoiceSelect(); restartIfPlaying(); };
+      const del = document.createElement('button'); del.className = 'btn small ghost'; del.textContent = t('del');
+      del.onclick = async () => {
+        if (!confirm(t('confirmDelVoice'))) return;
+        if (S.playing && neuralId() && neural.parseId(neuralId()).key === v.key) pause();
+        await neural.removeVoice(v);
+        for (const k of Object.keys(prefs.voices)) if (neural.parseId(prefs.voices[k])?.key === v.key) delete prefs.voices[k];
+        savePrefs(); N.valid = false; fillVoiceSelect();
+      };
+      act.append(use, del);
+    } else {
+      const dl = document.createElement('button'); dl.className = 'btn small'; dl.textContent = t('download');
+      dl.onclick = () => startDownload(v, lang);
+      act.append(dl);
+    }
+    row.append(info, act);
+    box.append(row);
+  }
+}
+async function startDownload(v, lang) {
+  if (downloading.has(v.key)) return;
+  if (!navigator.onLine) { toast(t('needsNet')); return; }
+  downloading.set(v.key, 0); fillVoiceSelect();
+  navigator.storage?.persist?.();
+  let last = 0;
+  try {
+    await neural.downloadVoice(v, (got, total) => {
+      downloading.set(v.key, total ? got / total : 0);
+      if (Date.now() - last > 500) { last = Date.now(); const box = $('#natList'); if (box) renderNaturalList(lang, ...lastNat(lang)); }
+    });
+    downloading.delete(v.key);
+    if (!neural.parseId(prefs.voices[lang])) { prefs.voices[lang] = v.id; savePrefs(); restartIfPlaying(); }
+    toast(t('voiceReady'));
+  } catch (e) {
+    console.error(e); downloading.delete(v.key); toast(t('downloadError'));
+  }
+  fillVoiceSelect();
+}
+// guarda a última lista para redesenhar o progresso sem consultar tudo de novo
+const natMemo = new Map();
+function lastNat(lang) { return natMemo.get(lang) || [[], []]; }
+
+async function playSample(lang) {
+  if (S.playing) pause();
+  N.valid = false;
+  const id = neural.parseId(prefs.voices[lang]) ? prefs.voices[lang] : null;
+  if (!id) {
+    synth?.cancel();
+    const u = new SpeechSynthesisUtterance(SAMPLES[lang]);
+    const v = currentVoice(lang); if (v) u.voice = v; u.lang = v?.lang || lang; u.rate = Math.min(prefs.rate, 2);
+    synth?.speak(u);
+    return;
+  }
+  // destrava o áudio dentro do toque e depois troca pelo trecho gerado
+  N.audio.loop = true; N.audio.src = neural.silence(); N.audio.play().catch(() => {});
+  try {
+    const v = await neural.voiceById(id);
+    const r = await neural.synth(v, [SAMPLES[lang]]);
+    N.audio.loop = false; N.audio.src = URL.createObjectURL(neural.toWav(r.pcms, r.sampleRate));
+    N.audio.playbackRate = prefs.rate; N.audio.play().catch(() => {});
+  } catch (e) { console.error(e); N.audio.pause(); toast(t('voiceError')); }
 }
 
 function openSettings(inReader) {
@@ -562,21 +897,18 @@ function openSettings(inReader) {
     vs.id = 'voiceSel';
     vs.dataset.lang = inReader ? bookLang() : getUiLang();
     langPick.onchange = () => { vs.dataset.lang = langPick.value; fillVoiceSelect(); };
-    vs.onchange = () => { prefs.voices[vs.dataset.lang] = vs.value; savePrefs(); restartIfPlaying(); };
+    vs.onchange = () => { prefs.voices[vs.dataset.lang] = vs.value; savePrefs(); restartIfPlaying(); fillVoiceSelect(); };
     const row = document.createElement('div'); row.className = 'row-between'; row.style.marginTop = '8px';
     const count = document.createElement('small'); count.id = 'voiceCount'; count.style.color = 'var(--muted)';
     const sample = document.createElement('button'); sample.className = 'btn ghost'; sample.textContent = t('sample');
-    sample.onclick = () => {
-      const lang = vs.dataset.lang;
-      if (S.playing) pause();
-      synth.cancel();
-      const u = new SpeechSynthesisUtterance(SAMPLES[lang]);
-      const v = currentVoice(lang); if (v) u.voice = v; u.lang = v?.lang || lang; u.rate = prefs.rate;
-      synth.speak(u);
-    };
+    sample.onclick = () => playSample(vs.dataset.lang);
     row.append(count, sample);
     voiceWrap.append(vs, row);
     body.append(field(t('voice'), voiceWrap));
+    const nat = document.createElement('div'); nat.id = 'natList'; nat.className = 'nat-list';
+    const natHint = document.createElement('p'); natHint.className = 'hint'; natHint.textContent = t('naturalHint');
+    const natWrap = document.createElement('div'); natWrap.append(natHint, nat);
+    body.append(field(t('naturalTitle'), natWrap));
     fillVoiceSelect();
 
     body.append(field(t('speed'), speedControl()));
@@ -595,15 +927,16 @@ function openSettings(inReader) {
 function speedControl() {
   const wrap = document.createElement('div');
   const big = document.createElement('div'); big.className = 'speed-big'; big.textContent = fmtRate(prefs.rate);
-  const range = document.createElement('input'); range.type = 'range'; range.min = 0.5; range.max = 2; range.step = 0.05; range.value = prefs.rate;
-  const setFill = () => range.style.setProperty('--fill', ((range.value - 0.5) / 1.5 * 100) + '%');
+  const range = document.createElement('input'); range.type = 'range'; range.min = 0.5; range.max = MAX_RATE; range.step = 0.05; range.value = prefs.rate;
+  const setFill = () => range.style.setProperty('--fill', ((range.value - 0.5) / (MAX_RATE - 0.5) * 100) + '%');
   setFill();
   const apply = (v) => { prefs.rate = Math.round(v * 100) / 100; savePrefs(); big.textContent = fmtRate(prefs.rate); updateSpeedBtn(); if (S.blocks.length) updateProgress(); };
   range.oninput = () => { setFill(); apply(+range.value); };
-  range.onchange = () => restartIfPlaying();
-  const presets = segButtons(RATES.map(r => [r, fmtRate(r)]), prefs.rate, (v) => { range.value = v; setFill(); apply(v); restartIfPlaying(); });
+  range.onchange = () => applyRate();
+  const presets = segButtons(RATES.map(r => [r, fmtRate(r)]), prefs.rate, (v) => { range.value = v; setFill(); apply(v); applyRate(); });
   presets.style.marginTop = '8px';
-  wrap.append(big, range, presets);
+  const note = document.createElement('p'); note.className = 'hint'; note.textContent = t('rateNote');
+  wrap.append(big, range, presets, note);
   return wrap;
 }
 const fmtRate = (r) => `${r.toFixed(2).replace(/0$/, '')}×`;
@@ -671,8 +1004,13 @@ function toast(msg) {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => { el.hidden = true; }, 3800);
 }
-function busy(on, text, frac) {
+function busy(on, text, frac, onCancel) {
   $('#busy').hidden = !on;
+  const c = $('#busyCancel');
+  c.hidden = !(on && onCancel);
+  c.textContent = t('cancel');
+  c.onclick = onCancel ? () => { onCancel(); c.disabled = true; } : null;
+  if (!on || !onCancel) c.disabled = false;
   if (text != null) $('#busyText').textContent = text;
   if (frac != null) $('#busyBar').style.width = Math.round(frac * 100) + '%';
 }
