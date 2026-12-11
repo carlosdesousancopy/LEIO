@@ -8,7 +8,7 @@ Leitor pessoal de livros em voz alta para o iPhone (app web instalável).
 - Funciona **sem internet** depois da primeira abertura. Os livros ficam guardados só no aparelho.
 
 ## Instalar no iPhone
-1. Abra o endereço do app no **Safari**.
+1. Abra https://carlosdesousancopy.github.io/LEIO/ no **Safari**.
 2. Toque em **Compartilhar** › **Adicionar à Tela de Início**.
 
 ## Vozes
