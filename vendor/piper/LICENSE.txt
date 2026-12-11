@@ -1,3 +1,0 @@
-piper_phonemize (via @diffusionstudio/piper-wasm, MIT) com dados do espeak-ng (GPL-3.0).
-https://github.com/rhasspy/piper-phonemize  https://github.com/espeak-ng/espeak-ng
-Vozes Piper: https://huggingface.co/rhasspy/piper-voices (licença de cada voz no MODEL_CARD).
