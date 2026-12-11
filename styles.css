@@ -159,3 +159,6 @@ select { width: 100%; font: inherit; font-size: 16px; padding: 11px 12px; border
 .lang-pick button { padding: 12px; border-radius: 12px; border: 1px solid var(--line); background: var(--panel); color: var(--ink); font-size: 16px; text-align: left; }
 .lang-pick button.on { border-color: var(--accent); box-shadow: 0 0 0 2px var(--sent); }
 #busyCancel { margin-top: 14px; }
+
+/* Repetir a frase devagar */
+#slowBtn.on { color: var(--accent); background: var(--line); }

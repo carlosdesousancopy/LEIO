@@ -1,34 +1,8 @@
 // Extrai o texto de PDF, EPUB e TXT em blocos { t: 'p' | 'h', x: texto }.
 // As bibliotecas chegam por parâmetro, assim o mesmo código roda no app e nos testes.
 
-const SUPPORTED = { pt: 'pt-BR', es: 'es-ES', en: 'en-US', fr: 'fr-FR', it: 'it-IT' };
-
-export function normLang(code) {
-  if (!code) return null;
-  const base = String(code).trim().toLowerCase().slice(0, 2);
-  return SUPPORTED[base] || null;
-}
-
-const STOP = {
-  'pt-BR': 'não uma você do da dos das em um são também isso ele ela mais foi ao pelo pela então já nós seu sua muito quando como',
-  'es-ES': 'el los las del y pero muy también está son fue al por eso ya sí cuando como su sus yo hay usted esto',
-  'en-US': 'the and of to is that with for it was this you he she are not have be his her they which',
-  'fr-FR': 'le les et des une est pas pour dans qui au sur avec ce il elle nous vous sont mais plus du je',
-  'it-IT': 'il che di non per sono del della gli è nel alla ma anche questo lui lei ho mi si come lo',
-};
-const STOPSETS = Object.fromEntries(Object.entries(STOP).map(([k, v]) => [k, new Set(v.split(' '))]));
-
-export function detectLang(text, fallback = 'pt-BR') {
-  const words = (text.toLowerCase().match(/\p{L}+/gu) || []).slice(0, 4000);
-  if (words.length < 5) return fallback;
-  let best = fallback, bestScore = 0;
-  for (const [lang, set] of Object.entries(STOPSETS)) {
-    let s = 0;
-    for (const w of words) if (set.has(w)) s++;
-    if (s > bestScore) { bestScore = s; best = lang; }
-  }
-  return best;
-}
+import { normLang, detectLang, pickBookLang } from './lang.js';
+export { normLang, detectLang };
 
 const clean = (s) => s.replace(/­/g, '').replace(/[  -​  　]/g, ' ').replace(/\s+/g, ' ').trim();
 const ENDS_SENTENCE = /[.!?…:;»”"')\]]$/;
@@ -41,7 +15,7 @@ export function parseTxt(text, name) {
     const x = clean(dehyphenateLines(p.split('\n')));
     if (x) blocks.push({ t: 'p', x });
   }
-  return { title: name.replace(/\.[^.]+$/, ''), author: '', blocks, toc: [], lang: detectLang(blocks.slice(0, 200).map(b => b.x).join(' ')) };
+  return { title: name.replace(/\.[^.]+$/, ''), author: '', blocks, toc: [], lang: pickBookLang(null, blocks) };
 }
 
 function dehyphenateLines(lines) {
@@ -151,7 +125,7 @@ export async function parsePdf(data, pdfjsLib, name, onProgress = () => {}) {
 
   const info = meta?.info || {};
   const title = clean(info.Title || '') || name.replace(/\.[^.]+$/, '');
-  const lang = normLang(info.Language) || detectLang(blocks.slice(0, 300).map(b => b.x).join(' '));
+  const lang = pickBookLang(info.Language, blocks);
   await doc.destroy();
   return { title, author: clean(info.Author || ''), blocks, toc, lang, scanRatio };
 }
@@ -291,7 +265,7 @@ export async function parseEpub(data, JSZip, DOMParserImpl, name, onProgress = (
     }
   } catch { cover = null; }
 
-  const lang = normLang(meta('language')) || detectLang(blocks.slice(0, 300).map(b => b.x).join(' '));
+  const lang = pickBookLang(meta('language'), blocks);
   return { title: meta('title') || name.replace(/\.[^.]+$/, ''), author: meta('creator'), blocks, toc, lang, cover };
 }
 

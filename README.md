@@ -4,6 +4,8 @@ Leitor pessoal de livros em voz alta para o iPhone (app web instalável).
 
 - Abre **PDF**, **EPUB** e **TXT**.
 - Lê em voz alta com destaque da frase e da palavra, em **português (Brasil)**, **espanhol (Espanha)**, **inglês (EUA)**, **francês (França)** e **italiano**.
+- Reconhece sozinho o idioma do livro pelo texto e usa uma voz desse idioma.
+- Botão para **repetir a frase devagar** (seta circular com ½), bom para treinar a pronúncia. A velocidade lenta se escolhe nos Ajustes.
 - Lembra onde você parou em cada livro.
 - Funciona **sem internet** depois da primeira abertura. Os livros ficam guardados só no aparelho.
 

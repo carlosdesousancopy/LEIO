@@ -1,9 +1,9 @@
 // Guarda o app no aparelho para funcionar sem internet.
-const VERSION = 'leio-v2';
+const VERSION = 'leio-v3';
 const BIG = 'leio-big-v1';       // motores de voz e de leitura de páginas (baixados na primeira vez que são usados)
 const KEEP = [VERSION, BIG, 'leio-voices-v1'];
 const ASSETS = [
-  './', './index.html', './styles.css', './app.js', './i18n.js', './parsers.js', './db.js',
+  './', './index.html', './styles.css', './app.js', './i18n.js', './parsers.js', './db.js', './lang.js', './pronounce.js',
   './neural.js', './tts-worker.js', './ocr.js', './voices-piper.json',
   './manifest.webmanifest', './icons/icon.svg', './icons/icon-180.png', './icons/icon-192.png', './icons/icon-512.png', './icons/icon-maskable-512.png',
   './vendor/pdf.min.js', './vendor/pdf.worker.min.js', './vendor/jszip.min.js',
