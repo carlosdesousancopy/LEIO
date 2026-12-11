@@ -9,6 +9,22 @@ import { pt, langName, SLOW_RATES } from './pronounce.js';
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL('./vendor/pdf.worker.min.js', import.meta.url).href;
 
 const $ = (s) => document.querySelector(s);
+const APP_VERSION = 4;
+
+// Guarda o último erro, para aparecer nos Ajustes e ajudar a achar o problema.
+function noteError(msg) { try { localStorage.setItem('leio:lastError', JSON.stringify({ msg: String(msg).slice(0, 200), at: Date.now(), v: APP_VERSION })); } catch {} }
+window.addEventListener('error', (e) => noteError(e.message || e.error));
+window.addEventListener('unhandledrejection', (e) => noteError(e.reason?.message || e.reason));
+
+// Se a página veio de uma versão antiga guardada, cria o que faltar em vez de travar.
+function ensureEl(id, make) { return document.getElementById(id) || make(); }
+ensureEl('np', () => { const a = document.createElement('audio'); a.id = 'np'; a.setAttribute('playsinline', ''); a.preload = 'auto'; document.body.append(a); return a; });
+ensureEl('slowBtn', () => {
+  const b = document.createElement('button'); b.id = 'slowBtn'; b.className = 'icon big'; b.dataset.paria = 'slow';
+  b.innerHTML = '<svg viewBox="0 0 24 24"><path d="M4.5 12a7.5 7.5 0 1 0 2.2-5.3" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" fill="none"/><path d="M6.2 2.8v4.4h4.4" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>';
+  document.getElementById('prevBtn')?.before(b);
+  return b;
+});
 const synth = window.speechSynthesis;
 const CHARS_PER_SEC = 14.5; // ritmo médio de leitura a 1×
 const AHEAD = 3; // frases enfileiradas à frente, para a voz não parar entre elas
@@ -214,7 +230,7 @@ const N = {
   waiting: false, valid: false, voice: null, first: true, lastMark: null, switching: false,
 };
 N.audio.preservesPitch = true; N.audio.webkitPreservesPitch = true; N.audio.mozPreservesPitch = true;
-const FIRST_CHARS = 140, CHUNK_CHARS = 650, AHEAD_SEC = 900;
+const FIRST_CHARS = 140, CHUNK_CHARS = 650, AHEAD_SEC = 90; // áudio pronto à frente: pouco, para não esgotar a memória do iPhone
 
 async function playNeural() {
   S.playing = true; updatePlayBtn(); S.userScrollAt = 0; releaseWake();
@@ -1044,7 +1060,10 @@ function openSettings(inReader) {
     body.append(field(t('uiLang'), ui));
     const hint = document.createElement('p'); hint.className = 'hint'; hint.textContent = t('voicesHint');
     const hint2 = document.createElement('p'); hint2.className = 'hint'; hint2.textContent = pt('slowHint');
-    body.append(hint2, hint);
+    const ver = document.createElement('p'); ver.className = 'hint'; ver.style.opacity = '.7';
+    const last = safeJSON(localStorage.getItem('leio:lastError'));
+    ver.textContent = `Leio v${APP_VERSION}` + (last.msg ? ` · ${new Date(last.at).toLocaleString()} · ${last.msg}` : '');
+    body.append(hint2, hint, ver);
   });
 }
 function speedControl() {

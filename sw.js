@@ -1,5 +1,5 @@
 // Guarda o app no aparelho para funcionar sem internet.
-const VERSION = 'leio-v3';
+const VERSION = 'leio-v4';
 const BIG = 'leio-big-v1';       // motores de voz e de leitura de páginas (baixados na primeira vez que são usados)
 const KEEP = [VERSION, BIG, 'leio-voices-v1'];
 const ASSETS = [
@@ -10,7 +10,8 @@ const ASSETS = [
 ];
 
 self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(VERSION).then((c) => c.addAll(ASSETS)).then(() => self.skipWaiting()));
+  // cache: 'reload' busca tudo direto do servidor, para não misturar arquivos novos com antigos guardados pelo navegador
+  e.waitUntil(caches.open(VERSION).then((c) => c.addAll(ASSETS.map((u) => new Request(u, { cache: 'reload' })))).then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', (e) => {
