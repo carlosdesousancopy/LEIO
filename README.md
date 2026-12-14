@@ -12,7 +12,7 @@ Leitor pessoal de livros em voz alta para o iPhone (app web instalável).
 
 ## Voz Kokoro (português e inglês)
 A mesma voz do app de inglês. O livro não é lido pelo iPhone: o GitHub gera o áudio inteiro antes, de graça, e o Leio só toca o MP3, também com a tela bloqueada.
-1. No livro, toque e segure (ou no menu do livro) › **Gerar voz Kokoro**.
+1. Na biblioteca, toque nos três pontinhos do livro › **Gerar voz Kokoro**.
 2. Na primeira vez, cole a chave do GitHub (veja abaixo).
 3. Espere o áudio ficar pronto (de 10 a 40 minutos para um livro inteiro). Pode fechar o app.
 
