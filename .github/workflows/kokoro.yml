@@ -1,0 +1,100 @@
+# Gera o áudio Kokoro dos livros que o Leio manda para kokoro/fila/.
+# Roda sozinho no GitHub, de graça (repositório público), sem precisar do computador ligado.
+name: Voz Kokoro
+
+on:
+  push:
+    branches: [main]
+    paths: ['kokoro/fila/**']
+  workflow_dispatch:
+
+concurrency:
+  group: kokoro
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pages: write
+
+jobs:
+  plano:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.p.outputs.matrix }}
+      tem: ${{ steps.p.outputs.tem }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: p
+        run: python3 kokoro/gerar.py plan kokoro/fila plano.json
+      - uses: actions/upload-artifact@v4
+        with: { name: plano, path: plano.json, retention-days: 3 }
+
+  gerar:
+    needs: plano
+    if: needs.plano.outputs.tem == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: true
+      max-parallel: 20
+      matrix: ${{ fromJson(needs.plano.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { sparse-checkout: 'kokoro' }
+      - uses: actions/download-artifact@v4
+        with: { name: plano }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - uses: actions/cache@v4
+        with: { path: ~/kokoro, key: kokoro-v1.0-fp32 }
+      - name: Modelo e programas
+        run: |
+          sudo apt-get install -y -qq ffmpeg >/dev/null
+          pip install -q kokoro-onnx soundfile
+          mkdir -p ~/kokoro
+          R=https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0
+          for f in kokoro-v1.0.onnx voices-v1.0.bin; do [ -s ~/kokoro/$f ] || curl -sSfL -o ~/kokoro/$f $R/$f; done
+      - name: Gerar áudio
+        run: python3 kokoro/gerar.py gen kokoro/fila plano.json ${{ matrix.lote }} partes
+      - uses: actions/upload-artifact@v4
+        with: { name: 'partes-${{ matrix.lote }}', path: partes, retention-days: 3 }
+
+  publicar:
+    needs: [plano, gerar]
+    if: needs.plano.outputs.tem == '1'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: plano }
+      - uses: actions/download-artifact@v4
+        with: { pattern: 'partes-*', path: partes }
+      - name: Juntar e publicar
+        run: |
+          python3 kokoro/gerar.py fim kokoro/fila plano.json partes kokoro/livros
+          for id in $(python3 -c "import json;print(' '.join(json.load(open('plano.json'))['books']))"); do
+            git rm -q --cached "kokoro/fila/$id.json" 2>/dev/null || true; rm -f "kokoro/fila/$id.json"
+          done
+          git config user.name "Leio Kokoro"; git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add kokoro/livros kokoro/fila
+          git commit -q -m "Voz Kokoro: áudio pronto" || exit 0
+          for i in 1 2 3 4 5; do git pull -q --rebase && git push -q && break; sleep 5; done
+      - name: Atualizar o site
+        run: curl -s -X POST -H "Authorization: Bearer ${{ github.token }}" -H "Accept: application/vnd.github+json" https://api.github.com/repos/${{ github.repository }}/pages/builds || true
+
+  falhou:
+    needs: [plano, gerar, publicar]
+    if: failure()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Avisar o app
+        run: |
+          for f in kokoro/fila/*.json; do
+            id=$(basename "$f" .json); mkdir -p "kokoro/livros/$id"
+            echo "{\"erro\":1,\"at\":$(date +%s)}" > "kokoro/livros/$id/erro.json"
+            git rm -q "$f"
+          done
+          git config user.name "Leio Kokoro"; git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add kokoro/livros; git commit -q -m "Voz Kokoro: falhou" || exit 0
+          for i in 1 2 3; do git pull -q --rebase && git push -q && break; sleep 5; done
