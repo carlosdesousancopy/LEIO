@@ -1,5 +1,5 @@
 // Guarda o app no aparelho para funcionar sem internet.
-const VERSION = 'leio-v6';
+const VERSION = 'leio-v7';
 const BIG = 'leio-big-v1';        // motor das vozes naturais (baixado na primeira vez que é usado)
 const KEEP = [VERSION, BIG, 'leio-voices-v1']; // vozes naturais já baixadas ficam guardadas
 const ASSETS = [
@@ -24,6 +24,7 @@ self.addEventListener('fetch', (e) => {
   const url = new URL(req.url);
   if (req.method !== 'GET' || url.origin !== self.location.origin) return;
   if (url.pathname.includes('/teste/')) return; // o Leio Teste tem o próprio guardador
+  if (url.pathname.includes('/kokoro/')) return; // áudio Kokoro: direto do site (o iPhone pede pedaços do MP3)
   const big = /\/vendor\/(ort|piper)\//.test(url.pathname);
   e.respondWith((async () => {
     const cache = await caches.open(big ? BIG : VERSION);

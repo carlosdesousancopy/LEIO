@@ -9,7 +9,7 @@ import { pt, langName, SLOW_RATES } from './pronounce.js';
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL('./vendor/pdf.worker.min.js', import.meta.url).href;
 
 const $ = (s) => document.querySelector(s);
-const APP_VERSION = 6;
+const APP_VERSION = 7;
 
 // Guarda o último erro, para aparecer nos Ajustes e ajudar a achar o problema.
 function noteError(msg) { try { localStorage.setItem('leio:lastError', JSON.stringify({ msg: String(msg).slice(0, 200), at: Date.now(), v: APP_VERSION })); } catch {} }
@@ -89,6 +89,12 @@ function currentVoice(lang = bookLang()) {
 }
 const bookLang = () => S.meta?.lang || 'pt-BR';
 const neuralId = (lang = bookLang()) => (neural.parseId(prefs.voices[lang]) ? prefs.voices[lang] : null);
+// Voz Kokoro: áudio gerado antes no GitHub (kokoro/livros/<id>/), o app só toca o MP3.
+const KOKORO_LANGS = ['pt-BR', 'en-US'];
+const KOKORO_REPO = 'carlosdesousancopy/LEIO';
+const K = { id: null, meta: null };
+const kokoroOn = () => !!(K.meta && S.meta && K.id === S.meta.id && K.meta.lang === bookLang() && !S.meta.kokoroOff);
+const useAudio = () => kokoroOn() || !!neuralId();
 
 // ---------- Frases ----------
 function splitSentences(text, lang) {
@@ -198,7 +204,7 @@ function startSpeaking() {
   if (synth.speaking || synth.pending) { synth.cancel(); setTimeout(go, 90); } else go();
 }
 function play() {
-  if (neuralId()) { playNeural(); return; }
+  if (useAudio()) { playNeural(); return; }
   if (!synth) { toast(t('noVoice')); return; }
   if (!currentVoice() && voices.length) toast(t('noVoice'));
   S.playing = true; updatePlayBtn(); S.userScrollAt = 0;
@@ -225,16 +231,16 @@ function jump(b, s, { scroll = true } = {}) {
   S.s = Math.max(0, Math.min(s, segs(S.b).length - 1));
   if (scroll) S.userScrollAt = 0;
   N.valid = false;
-  if (S.playing) (neuralId() ? startNeural() : startSpeaking()); else highlight();
+  if (S.playing) (kokoroOn() ? startKokoro() : neuralId() ? startNeural() : startSpeaking()); else highlight();
   savePosSoon();
   if (resume) play();
 }
 // Recomeça do ponto atual (troca de voz ou de idioma).
-function restartIfPlaying() { N.valid = false; if (!S.playing) return; if (neuralId()) startNeural(); else { N.audio.pause(); startSpeaking(); } }
+function restartIfPlaying() { N.valid = false; if (!S.playing) return; if (kokoroOn()) startKokoro(); else if (neuralId()) startNeural(); else { N.audio.pause(); startSpeaking(); } }
 // Velocidade: a voz natural muda na hora; a do iPhone precisa recomeçar a frase.
 function applyRate() {
   N.audio.defaultPlaybackRate = prefs.rate; N.audio.playbackRate = N.waiting ? 1 : prefs.rate;
-  if (S.playing && !neuralId()) startSpeaking();
+  if (S.playing && !useAudio()) startSpeaking();
 }
 
 // ---------- Vozes naturais: tocam com a tela bloqueada ----------
@@ -254,7 +260,35 @@ async function playNeural() {
     if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing';
     return;
   }
-  startNeural();
+  if (kokoroOn()) startKokoro(); else startNeural();
+}
+// ---------- Voz Kokoro: toca as partes prontas, a partir da frase atual ----------
+function kokoroFind(b, s) {
+  const parts = K.meta.parts;
+  for (let k = 0; k < parts.length; k++) for (const m of parts[k].marks) if (m[0] > b || (m[0] === b && m[1] >= s)) return { k, t0: m[2] };
+  return null;
+}
+const kokoroUrl = (f) => new URL(`kokoro/livros/${K.id}/${f}`, location.href).href;
+function startKokoro() {
+  ++N.gen;
+  setRepeating(false);
+  S.gen++; if (synth?.speaking) synth.cancel();
+  clearChunks();
+  N.prod = null; N.valid = true; N.lastMark = null; N.first = false;
+  highlight();
+  const f = kokoroFind(S.b, S.s);
+  if (!f) { N.valid = false; S.playing = false; N.audio.pause(); updatePlayBtn(); savePos(); toast(t('done')); return; }
+  kokoroPart(f.k, Math.max(0, f.t0 - 0.05), prefs.rate);
+}
+function kokoroPart(k, t0, rate) {
+  const p = K.meta.parts[k];
+  N.cur = { url: kokoroUrl(p.f), marks: p.marks.map(([b, s, a, c]) => ({ b, s, t0: a, t1: c })), dur: p.dur, kokoro: k };
+  N.waiting = false; N.audio.loop = false; N.switching = true;
+  N.audio.src = N.cur.url + (t0 > 0.3 ? `#t=${t0.toFixed(2)}` : '');
+  N.audio.addEventListener('loadedmetadata', () => { if (t0 > 0.3 && Math.abs(N.audio.currentTime - t0) > 0.6) { try { N.audio.currentTime = t0; } catch {} } }, { once: true });
+  N.audio.defaultPlaybackRate = rate; N.audio.playbackRate = rate;
+  N.audio.play().catch((e) => { console.warn(e); noteError('kokoro: ' + e.message); });
+  if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing';
 }
 function holdSilence() {
   N.waiting = true;
@@ -341,6 +375,12 @@ async function produce(g) {
   }
 }
 function nextChunk() {
+  if (N.cur && N.cur.kokoro !== undefined) { // Kokoro: próxima parte do livro
+    const k = N.cur.kokoro + 1;
+    if (K.meta && k < K.meta.parts.length) { kokoroPart(k, 0, prefs.rate); return; }
+    N.cur = null; N.valid = false; S.playing = false; N.audio.pause(); updatePlayBtn(); savePos(); toast(t('done'));
+    return;
+  }
   if (N.cur) { URL.revokeObjectURL(N.cur.url); N.cur = null; }
   const c = N.chunks.shift();
   if (!c) {
@@ -360,11 +400,11 @@ function nextChunk() {
   if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing';
 }
 N.audio.addEventListener('ended', () => { if (S.repeating && R.neural) { endRepeat(true); return; } if (S.playing && !N.waiting) nextChunk(); });
-N.audio.addEventListener('timeupdate', () => tickNeural());
+N.audio.addEventListener('timeupdate', () => { if (S.repeating && R.kokoro && N.audio.currentTime >= R.kokoro.t1 + 0.05) { N.audio.pause(); endRepeat(true); return; } tickNeural(); });
 N.audio.addEventListener('playing', () => { N.switching = false; });
 N.audio.addEventListener('pause', () => {
   // pausa vinda de fora (fone tirado, ligação, botão da tela bloqueada)
-  if (S.playing && neuralId() && !N.audio.ended && !N.switching && N.audio.src && document.visibilityState === 'hidden') { S.playing = false; updatePlayBtn(); savePos(); }
+  if (S.playing && useAudio() && !N.audio.ended && !N.switching && N.audio.src && document.visibilityState === 'hidden') { S.playing = false; updatePlayBtn(); savePos(); }
 });
 function tickNeural() {
   if (!N.cur || N.waiting) return;
@@ -387,16 +427,16 @@ function tickNeural() {
   N.lastMark = key;
   markWord(ci, 0);
 }
-(function frame() { if (S.playing && neuralId() && document.visibilityState === 'visible') tickNeural(); requestAnimationFrame(frame); })();
+(function frame() { if (S.playing && useAudio() && document.visibilityState === 'visible') tickNeural(); requestAnimationFrame(frame); })();
 
 // ---------- Repetir a frase devagar (treino de pronúncia) ----------
 // Fala a frase atual uma vez, na velocidade lenta escolhida, com a voz do iPhone ou com a voz natural.
 // Se estava tocando, depois segue o livro na velocidade normal a partir da frase seguinte.
 // Tocar de novo durante a repetição recomeça a frase do início.
-const R = { gen: 0, p: null, resume: false, neural: false };
+const R = { gen: 0, p: null, resume: false, neural: false, kokoro: null };
 function setRepeating(on) {
   S.repeating = on;
-  if (!on) R.neural = false;
+  if (!on) { R.neural = false; R.kokoro = null; }
   $('#slowBtn')?.classList.toggle('on', on);
 }
 function repeatSlow() {
@@ -415,7 +455,19 @@ function repeatSlow() {
   updatePlayBtn();
   highlight();
   const text = prepareForSpeech(segs(p.b)[p.s]).trim();
-  if (neuralId()) repeatNeural(text, g); else repeatSystem(text, g);
+  if (kokoroOn()) repeatKokoro(p); else if (neuralId()) repeatNeural(text, g); else repeatSystem(text, g);
+}
+// Kokoro: toca de novo só o trecho da frase no MP3, na velocidade lenta.
+function repeatKokoro(p) {
+  const parts = K.meta.parts;
+  for (let k = 0; k < parts.length; k++) for (const m of parts[k].marks) if (m[0] === p.b && m[1] === p.s) {
+    R.neural = true; R.kokoro = { t1: m[3] };
+    kokoroPart(k, Math.max(0, m[2] - 0.05), prefs.slow);
+    N.cur.marks = [{ b: p.b, s: p.s, t0: m[2], t1: m[3] }];
+    if (m[2] <= 0.3) { try { N.audio.currentTime = 0; } catch {} }
+    return;
+  }
+  repeatSystem(prepareForSpeech(segs(p.b)[p.s]).trim(), R.gen);
 }
 function repeatSystem(text, g) {
   if (!synth) { setRepeating(false); toast(t('noVoice')); return; }
@@ -476,7 +528,7 @@ function cancelRepeat() {
 function endRepeat(ok) {
   const neuralRun = R.neural;
   setRepeating(false);
-  if (neuralRun) { if (N.cur) { URL.revokeObjectURL(N.cur.url); N.cur = null; } N.audio.defaultPlaybackRate = prefs.rate; }
+  if (neuralRun) { if (N.cur) { URL.revokeObjectURL(N.cur.url); N.cur = null; } N.audio.defaultPlaybackRate = prefs.rate; N.valid = false; }
   if (S.curSpan) S.curSpan.textContent = segs(S.b)[S.s];
   if (!ok) toast(t('speechError'));
   if (ok && R.resume) {
@@ -514,7 +566,7 @@ function releaseWake() { try { S.wake?.release(); } catch {} S.wake = null; }
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden') { savePos(); return; }
   if (!S.playing) return;
-  if (neuralId()) { highlight(); return; }
+  if (useAudio()) { highlight(); return; }
   requestWake(); setTimeout(() => { if (S.playing && !synth.speaking) startSpeaking(); }, 400);
 });
 window.addEventListener('pagehide', () => savePos());
@@ -678,6 +730,8 @@ async function openBook(id) {
   requestAnimationFrame(() => S.curSpan?.scrollIntoView({ block: 'center' }));
   updatePlayBtn(); updateSpeedBtn();
   meta.lastOpened = Date.now(); db.putMeta(meta);
+  K.id = null; K.meta = null;
+  if (meta.kokoro) kokoroCheck(meta).then(() => { if (S.meta?.id === meta.id && kokoroOn() && !S.playing) toast('Voz Kokoro pronta neste livro.'); });
   localStorage.setItem('leio:last', id);
 }
 async function closeBook() {
@@ -696,6 +750,7 @@ function showView(v) {
 async function renderLibrary() {
   let books = [];
   try { books = await db.listBooks(); } catch (e) { console.warn(e); }
+  for (const b of books) if (b.kokoro === 'enviado') kokoroCheck(b).then((st) => { if (st === 'pronto') toast(`Voz Kokoro pronta: ${b.title}`); if (st === 'erro') toast(`A voz Kokoro não ficou pronta: ${b.title}`); });
   books.sort((a, b) => (b.lastOpened || b.addedAt) - (a.lastOpened || a.addedAt));
   const grid = $('#books');
   grid.replaceChildren();
@@ -768,8 +823,107 @@ function bookMenu(b) {
       localStorage.removeItem('leio:pos:' + b.id);
       closeSheet(); renderLibrary();
     };
-    body.append(p, del);
+    body.append(p, kokoroSection(b), del);
   });
+}
+
+// ---------- Voz Kokoro: enviar o livro e ver se o áudio ficou pronto ----------
+// Confere no site se o áudio deste livro já existe. Guarda o resultado no livro.
+async function kokoroCheck(b) {
+  const base = `kokoro/livros/${b.id}/`;
+  try {
+    const r = await fetch(base + 'meta.json?t=' + Date.now(), { cache: 'no-store' });
+    if (r.ok) {
+      const m = await r.json();
+      if (S.meta?.id === b.id) { K.id = b.id; K.meta = m; }
+      if (b.kokoro !== 'pronto' || b.kokoroDur !== m.dur) { b.kokoro = 'pronto'; b.kokoroDur = m.dur; await db.putMeta(b); }
+      return 'pronto';
+    }
+    if (b.kokoro === 'enviado') {
+      const e = await fetch(base + 'erro.json?t=' + Date.now(), { cache: 'no-store' });
+      if (e.ok && (await e.json()).at * 1000 > (b.kokoroAt || 0) - 60000) { b.kokoro = 'erro'; await db.putMeta(b); return 'erro'; }
+    }
+  } catch (e) { console.warn(e); }
+  return b.kokoro || null;
+}
+const kokoroToken = () => localStorage.getItem('leio:gh') || '';
+function b64utf8(str) {
+  const bytes = new TextEncoder().encode(str);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+// Manda as frases do livro (cortadas igual à tela) para o GitHub gerar o áudio.
+async function kokoroSend(b) {
+  const content = await db.getContent(b.id);
+  if (!content) throw new Error('sem livro');
+  const blocks = content.blocks.map((bl) => ({ h: bl.t === 'h' ? 1 : 0, s: splitSentences(bl.x, b.lang).map((x) => prepareForSpeech(x).trim()) }));
+  const body = JSON.stringify({ v: 1, lang: b.lang, blocks });
+  const api = `https://api.github.com/repos/${KOKORO_REPO}/contents/kokoro/fila/${b.id}.json`;
+  const headers = { Authorization: `Bearer ${kokoroToken()}`, Accept: 'application/vnd.github+json' };
+  let sha;
+  const old = await fetch(api, { headers, cache: 'no-store' });
+  if (old.ok) sha = (await old.json()).sha;
+  const r = await fetch(api, { method: 'PUT', headers, body: JSON.stringify({ message: 'Leio: livro para a voz Kokoro', content: b64utf8(body), sha }) });
+  if (!r.ok) { const err = new Error('github ' + r.status); err.status = r.status; throw err; }
+  b.kokoro = 'enviado'; b.kokoroAt = Date.now(); b.kokoroOff = false; await db.putMeta(b);
+}
+function kokoroSection(b) {
+  const wrap = document.createElement('div');
+  const info = document.createElement('p'); info.className = 'hint';
+  const btn = document.createElement('button'); btn.className = 'btn'; btn.style.marginTop = '8px';
+  const btn2 = document.createElement('button'); btn2.className = 'btn ghost'; btn2.style.marginTop = '8px'; btn2.hidden = true;
+  const tokWrap = document.createElement('div'); tokWrap.hidden = true; tokWrap.style.marginTop = '8px';
+  const tok = document.createElement('input'); tok.type = 'password'; tok.placeholder = 'github_pat_...'; tok.autocomplete = 'off'; tok.style.width = '100%';
+  const tokHint = document.createElement('p'); tokHint.className = 'hint';
+  tokHint.textContent = 'Cole aqui a chave do GitHub (só precisa uma vez). Ela fica guardada só neste iPhone e serve só para enviar livros.';
+  tokWrap.append(tok, tokHint);
+  const dur = (sec) => { const m = Math.round(sec / 60); return m >= 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${m} min`; };
+  const show = () => {
+    btn2.hidden = true; btn.disabled = false;
+    if (!KOKORO_LANGS.includes(b.lang)) { info.textContent = 'Por enquanto a voz Kokoro é só para livros em português e inglês.'; btn.hidden = true; return; }
+    btn.hidden = false;
+    if (b.kokoro === 'pronto') {
+      info.textContent = `Pronta (${dur(b.kokoroDur || 0)} de áudio). ${b.kokoroOff ? 'Desligada neste livro.' : 'O livro toca com a voz Kokoro, também com a tela bloqueada. Precisa de internet para tocar.'}`;
+      btn.textContent = b.kokoroOff ? 'Usar a voz Kokoro' : 'Voltar para a voz de antes';
+      btn.onclick = async () => { b.kokoroOff = !b.kokoroOff; await db.putMeta(b); if (S.meta?.id === b.id) { S.meta.kokoroOff = b.kokoroOff; restartIfPlaying(); } show(); };
+      return;
+    }
+    if (b.kokoro === 'enviado') {
+      const mins = Math.round((Date.now() - (b.kokoroAt || 0)) / 60000);
+      info.textContent = `Gerando o áudio no GitHub (enviado há ${mins} min). Um livro inteiro costuma levar de 10 a 40 minutos. Pode fechar o app.`;
+      btn.textContent = 'Ver se já ficou pronto';
+      btn.onclick = async () => { btn.disabled = true; await kokoroCheck(b); show(); };
+      return;
+    }
+    info.textContent = b.kokoro === 'erro'
+      ? 'A geração do áudio falhou. Pode tentar de novo.'
+      : 'Gera o áudio do livro inteiro com a voz Kokoro, no GitHub. Depois o Leio só toca o MP3, também com a tela bloqueada.';
+    btn.textContent = b.kokoro === 'erro' ? 'Tentar de novo' : 'Gerar voz Kokoro';
+    btn.onclick = async () => {
+      if (!kokoroToken()) {
+        if (tokWrap.hidden) { tokWrap.hidden = false; tok.focus(); return; }
+        const v = tok.value.trim();
+        if (!v) { tok.focus(); return; }
+        localStorage.setItem('leio:gh', v);
+      }
+      btn.disabled = true; info.textContent = 'Enviando o livro…';
+      try { await kokoroSend(b); tokWrap.hidden = true; }
+      catch (e) {
+        console.error(e); noteError('kokoro envio: ' + e.message);
+        if (e.status === 401 || e.status === 403 || e.status === 404) { localStorage.removeItem('leio:gh'); tok.value = ''; tokWrap.hidden = false; toast('A chave do GitHub não foi aceita. Confira e cole de novo.'); }
+        else toast('Não deu para enviar. Confira a internet e tente de novo.');
+      }
+      show();
+    };
+  };
+  show();
+  if (b.kokoro === 'enviado') kokoroCheck(b).then(show);
+  const lbl = document.createElement('div'); lbl.className = 'lbl'; lbl.textContent = 'Voz Kokoro';
+  const f = document.createElement('div'); f.className = 'field'; f.style.marginTop = '18px';
+  const code = document.createElement('p'); code.className = 'hint'; code.style.opacity = '.6'; code.textContent = `Código do livro: ${b.id}`;
+  f.append(lbl, info, tokWrap, btn, btn2, code);
+  return f;
 }
 
 // ---------- Importar ----------
