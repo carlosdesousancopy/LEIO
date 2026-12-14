@@ -731,7 +731,7 @@ async function openBook(id) {
   updatePlayBtn(); updateSpeedBtn();
   meta.lastOpened = Date.now(); db.putMeta(meta);
   K.id = null; K.meta = null;
-  if (meta.kokoro) kokoroCheck(meta).then(() => { if (S.meta?.id === meta.id && kokoroOn() && !S.playing) toast('Voz Kokoro pronta neste livro.'); });
+  if (meta.kokoro || KOKORO_LANGS.includes(meta.lang)) kokoroCheck(meta).then(() => { if (S.meta?.id === meta.id && kokoroOn() && !S.playing) toast('Voz Kokoro pronta neste livro.'); });
   localStorage.setItem('leio:last', id);
 }
 async function closeBook() {
@@ -918,7 +918,7 @@ function kokoroSection(b) {
     };
   };
   show();
-  if (b.kokoro === 'enviado') kokoroCheck(b).then(show);
+  if (b.kokoro !== 'pronto' && KOKORO_LANGS.includes(b.lang)) kokoroCheck(b).then(show);
   const lbl = document.createElement('div'); lbl.className = 'lbl'; lbl.textContent = 'Voz Kokoro';
   const f = document.createElement('div'); f.className = 'field'; f.style.marginTop = '18px';
   const code = document.createElement('p'); code.className = 'hint'; code.style.opacity = '.6'; code.textContent = `Código do livro: ${b.id}`;

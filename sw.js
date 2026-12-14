@@ -1,5 +1,5 @@
 // Guarda o app no aparelho para funcionar sem internet.
-const VERSION = 'leio-v7b';
+const VERSION = 'leio-v7c';
 const BIG = 'leio-big-v1';        // motor das vozes naturais (baixado na primeira vez que é usado)
 const KEEP = [VERSION, BIG, 'leio-voices-v1']; // vozes naturais já baixadas ficam guardadas
 const ASSETS = [
