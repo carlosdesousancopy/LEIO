@@ -5,7 +5,7 @@ name: Voz Kokoro
 on:
   push:
     branches: [main]
-    paths: ['kokoro/fila/**']
+    paths: ['kokoro/fila/**', 'kokoro/gerar.py', '.github/workflows/kokoro.yml']
   workflow_dispatch:
 
 concurrency:
