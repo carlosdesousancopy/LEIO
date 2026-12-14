@@ -114,7 +114,7 @@ input[type=range]::-moz-range-thumb { width: 16px; height: 16px; border-radius: 
 
 .field { margin: 14px 0 6px; }
 .field > label, .field > .lbl { display: block; font-size: 13px; font-weight: 650; color: var(--muted); margin-bottom: 7px; text-transform: uppercase; letter-spacing: .05em; }
-select { width: 100%; font: inherit; font-size: 16px; padding: 11px 12px; border-radius: 12px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); -webkit-appearance: none; appearance: none;
+select, input.tok { width: 100%; font: inherit; font-size: 16px; padding: 11px 12px; border-radius: 12px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); -webkit-appearance: none; appearance: none;
   background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%), linear-gradient(135deg, var(--muted) 50%, transparent 50%);
   background-position: calc(100% - 18px) 50%, calc(100% - 12px) 50%; background-size: 6px 6px; background-repeat: no-repeat; padding-right: 34px; }
 .seg { display: flex; gap: 6px; flex-wrap: wrap; }

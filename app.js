@@ -874,7 +874,7 @@ function kokoroSection(b) {
   const btn = document.createElement('button'); btn.className = 'btn'; btn.style.marginTop = '8px';
   const btn2 = document.createElement('button'); btn2.className = 'btn ghost'; btn2.style.marginTop = '8px'; btn2.hidden = true;
   const tokWrap = document.createElement('div'); tokWrap.hidden = true; tokWrap.style.marginTop = '8px';
-  const tok = document.createElement('input'); tok.type = 'password'; tok.placeholder = 'github_pat_...'; tok.autocomplete = 'off'; tok.style.width = '100%';
+  const tok = document.createElement('input'); tok.type = 'password'; tok.placeholder = 'github_pat_...'; tok.autocomplete = 'off'; tok.className = 'tok';
   const tokHint = document.createElement('p'); tokHint.className = 'hint';
   tokHint.textContent = 'Cole aqui a chave do GitHub (só precisa uma vez). Ela fica guardada só neste iPhone e serve só para enviar livros.';
   tokWrap.append(tok, tokHint);
