@@ -867,7 +867,7 @@ const kokoroToken = () => localStorage.getItem('leio:gh') || '';
 const KCACHE = 'leio-kokoro-audio';
 const kKey = (job, f) => new URL(`./kokoro-audio/${job}/${f}`, location.href).href;
 const K_CHARS_MIN = 14.5 * 60;   // letras por minuto de áudio (a 1×)
-const K_RUN_PER_MIN = 0.6;       // minutos de máquina do GitHub por minuto de áudio (medido no repositório privado)
+const K_RUN_PER_MIN = 0.62;      // minutos de máquina do GitHub por minuto de áudio (medido: 18 min de áudio em 11,4 min)
 const kMin = (chars) => Math.max(1, Math.round(chars / K_CHARS_MIN));
 const kDur = (sec) => { const m = Math.max(1, Math.round(sec / 60)); return m >= 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${m} min`; };
 const kMB = (bytes) => `${Math.max(1, Math.round(bytes / 1048576))} MB`;
@@ -1171,8 +1171,9 @@ function kokoroSection(b) {
       go.textContent = `Gerar com ${pickVoice?.[1] === 'm' ? 'o' : 'a'} ${kVoiceName(pickVoice)}`;
       go.disabled = sending || !ch || !kokoroToken();
       if (!ch) { est.textContent = 'Este livro não tem texto para gerar.'; return; }
-      const min = kMin(ch.chars), run = Math.ceil(min * K_RUN_PER_MIN) + 3;
-      est.textContent = `Uns ${kDur(min * 60)} de áudio. O GitHub gasta uns ${run} dos 2.000 minutos grátis do mês, e fica pronto em uns ${Math.max(3, Math.ceil(run / Math.max(1, Math.ceil(min / 85))) )} min. Pode fechar o app enquanto isso.`
+      const min = kMin(ch.chars), parts = Math.max(1, Math.ceil(ch.chars / 12000)), shards = Math.min(20, parts), per = Math.ceil(parts / shards);
+      const run = Math.ceil(min * K_RUN_PER_MIN) + shards * 2, ready = Math.ceil(per * Math.min(min, 14) * K_RUN_PER_MIN) + 5;
+      est.textContent = `Uns ${kDur(min * 60)} de áudio. O GitHub gasta perto de ${run} dos 2.000 minutos grátis do mês, e fica pronto em uns ${ready} min (pode demorar mais se o GitHub estiver cheio). Pode fechar o app enquanto isso.`
         + (pickCh === 'all' && run > 400 ? ' Atenção: o livro inteiro usa uma parte grande dos minutos do mês. Gerar capítulo por capítulo sai mais leve.' : '');
     };
     go.onclick = async () => {
