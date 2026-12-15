@@ -1,7 +1,7 @@
 // Guarda o app no aparelho para funcionar sem internet.
-const VERSION = 'leio-v7c';
+const VERSION = 'leio-v8';
 const BIG = 'leio-big-v1';        // motor das vozes naturais (baixado na primeira vez que é usado)
-const KEEP = [VERSION, BIG, 'leio-voices-v1']; // vozes naturais já baixadas ficam guardadas
+const KEEP = [VERSION, BIG, 'leio-voices-v1', 'leio-kokoro-audio']; // vozes naturais já baixadas ficam guardadas
 const ASSETS = [
   './', './index.html', './styles.css', './app.js', './i18n.js', './parsers.js', './db.js', './lang.js', './pronounce.js',
   './neural.js', './tts-worker.js', './voices-piper.json',

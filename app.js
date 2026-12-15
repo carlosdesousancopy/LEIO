@@ -9,7 +9,7 @@ import { pt, langName, SLOW_RATES } from './pronounce.js';
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL('./vendor/pdf.worker.min.js', import.meta.url).href;
 
 const $ = (s) => document.querySelector(s);
-const APP_VERSION = 7;
+const APP_VERSION = 8;
 
 // Guarda o último erro, para aparecer nos Ajustes e ajudar a achar o problema.
 function noteError(msg) { try { localStorage.setItem('leio:lastError', JSON.stringify({ msg: String(msg).slice(0, 200), at: Date.now(), v: APP_VERSION })); } catch {} }
@@ -89,11 +89,30 @@ function currentVoice(lang = bookLang()) {
 }
 const bookLang = () => S.meta?.lang || 'pt-BR';
 const neuralId = (lang = bookLang()) => (neural.parseId(prefs.voices[lang]) ? prefs.voices[lang] : null);
-// Voz Kokoro: áudio gerado antes no GitHub (kokoro/livros/<id>/), o app só toca o MP3.
+// Voz Kokoro: áudio gerado antes no GitHub, o app só toca o MP3.
+// Novo (v8): capítulos gerados no repositório PRIVADO leio-vozes, baixados com a chave e guardados no iPhone.
+// Antigo (v7): livros inteiros em kokoro/livros/<id>/ do repositório público, tocados pela internet.
 const KOKORO_LANGS = ['pt-BR', 'en-US'];
-const KOKORO_REPO = 'carlosdesousancopy/LEIO';
-const K = { id: null, meta: null };
-const kokoroOn = () => !!(K.meta && S.meta && K.id === S.meta.id && K.meta.lang === bookLang() && !S.meta.kokoroOff);
+const VOZES_REPO = 'carlosdesousancopy/leio-vozes';
+const KVOICES = { 'pt-BR': [['pf_dora', 'Dora'], ['pm_alex', 'Alex']], 'en-US': [['af_heart', 'Heart']] };
+const kVoiceName = (v) => Object.values(KVOICES).flat().find((x) => x[0] === v)?.[1] || v || '';
+const K = { id: null, parts: [], pending: new Map() };
+const cmpPos = (a, b) => a.b - b.b || a.s - b.s;
+// Acha o trecho com áudio Kokoro que cobre a frase (pula frases sem letras, que não têm áudio).
+function kFind(b, s) {
+  if (!S.meta || K.id !== S.meta.id || !K.parts.length || !S.blocks.length) return null;
+  let p = { b, s }, n = 0;
+  while (p && !speakable(segs(p.b)[p.s] || '') && n++ < 300) p = nextPos(p);
+  if (!p) return null;
+  const lang = bookLang();
+  for (let k = 0; k < K.parts.length; k++) {
+    const P = K.parts[k];
+    if (P.lang !== lang || cmpPos(P.first, p) > 0 || cmpPos(p, P.last) > 0) continue;
+    for (const m of P.marks) if (m[0] > p.b || (m[0] === p.b && m[1] >= p.s)) return { k, t0: m[2] };
+  }
+  return null;
+}
+const kokoroOn = () => !!(S.meta && !S.meta.kokoroOff && kFind(S.b, S.s));
 const useAudio = () => kokoroOn() || !!neuralId();
 
 // ---------- Frases ----------
@@ -263,12 +282,6 @@ async function playNeural() {
   if (kokoroOn()) startKokoro(); else startNeural();
 }
 // ---------- Voz Kokoro: toca as partes prontas, a partir da frase atual ----------
-function kokoroFind(b, s) {
-  const parts = K.meta.parts;
-  for (let k = 0; k < parts.length; k++) for (const m of parts[k].marks) if (m[0] > b || (m[0] === b && m[1] >= s)) return { k, t0: m[2] };
-  return null;
-}
-const kokoroUrl = (f) => new URL(`kokoro/livros/${K.id}/${f}`, location.href).href;
 function startKokoro() {
   ++N.gen;
   setRepeating(false);
@@ -276,19 +289,33 @@ function startKokoro() {
   clearChunks();
   N.prod = null; N.valid = true; N.lastMark = null; N.first = false;
   highlight();
-  const f = kokoroFind(S.b, S.s);
-  if (!f) { N.valid = false; S.playing = false; N.audio.pause(); updatePlayBtn(); savePos(); toast(t('done')); return; }
+  const f = kFind(S.b, S.s);
+  if (!f) { N.valid = false; if (neuralId()) startNeural(); else { N.audio.pause(); startSpeaking(); } return; }
   kokoroPart(f.k, Math.max(0, f.t0 - 0.05), prefs.rate);
 }
-function kokoroPart(k, t0, rate) {
-  const p = K.meta.parts[k];
-  N.cur = { url: kokoroUrl(p.f), marks: p.marks.map(([b, s, a, c]) => ({ b, s, t0: a, t1: c })), dur: p.dur, kokoro: k };
-  N.waiting = false; N.audio.loop = false; N.switching = true;
-  N.audio.src = N.cur.url + (t0 > 0.3 ? `#t=${t0.toFixed(2)}` : '');
-  N.audio.addEventListener('loadedmetadata', () => { if (t0 > 0.3 && Math.abs(N.audio.currentTime - t0) > 0.6) { try { N.audio.currentTime = t0; } catch {} } }, { once: true });
-  N.audio.defaultPlaybackRate = rate; N.audio.playbackRate = rate;
-  N.audio.play().catch((e) => { console.warn(e); noteError('kokoro: ' + e.message); });
-  if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing';
+// Toca a parte k a partir de t0. As partes do repositório privado vêm do iPhone (ou são baixadas na hora).
+function kokoroPart(k, t0, rate, marksOnly) {
+  const P = K.parts[k];
+  const g = N.gen;
+  const go = (url, isBlob) => {
+    if (g !== N.gen) { if (isBlob) URL.revokeObjectURL(url); return; }
+    if (N.cur) URL.revokeObjectURL(N.cur.url);
+    N.cur = { url, marks: marksOnly || P.marks.map(([b, s, a, c]) => ({ b, s, t0: a, t1: c })), dur: P.dur, kokoro: k };
+    N.waiting = false; N.audio.loop = false; N.switching = true;
+    N.audio.src = url + (!isBlob && t0 > 0.3 ? `#t=${t0.toFixed(2)}` : '');
+    N.audio.addEventListener('loadedmetadata', () => { if ((isBlob ? t0 > 0.05 : t0 > 0.3) && Math.abs(N.audio.currentTime - t0) > 0.3) { try { N.audio.currentTime = t0; } catch {} } }, { once: true });
+    N.audio.defaultPlaybackRate = rate; N.audio.playbackRate = rate;
+    N.audio.play().catch((e) => { console.warn(e); noteError('kokoro: ' + e.message); });
+    if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing';
+    if (!marksOnly) kPrefetch(k);
+  };
+  if (P.src === 'pub') { go(P.url, false); return; }
+  N.cur = null; holdSilence(); // segura o áudio do iPhone enquanto abre o MP3 guardado
+  kBlob(P).then((blob) => go(URL.createObjectURL(blob), true)).catch((e) => {
+    if (g !== N.gen) return;
+    console.error(e); noteError('kokoro parte: ' + e.message);
+    pause(); toast(e.code === 'auth' ? 'A chave do GitHub não abriu o áudio. Confira nos Ajustes.' : 'Não consegui abrir o áudio Kokoro deste trecho. Ele ainda não foi baixado: conecte à internet uma vez.');
+  });
 }
 function holdSilence() {
   N.waiting = true;
@@ -375,10 +402,18 @@ async function produce(g) {
   }
 }
 function nextChunk() {
-  if (N.cur && N.cur.kokoro !== undefined) { // Kokoro: próxima parte do livro
-    const k = N.cur.kokoro + 1;
-    if (K.meta && k < K.meta.parts.length) { kokoroPart(k, 0, prefs.rate); return; }
-    N.cur = null; N.valid = false; S.playing = false; N.audio.pause(); updatePlayBtn(); savePos(); toast(t('done'));
+  if (N.cur && N.cur.kokoro !== undefined) { // Kokoro: próxima parte, se o trecho seguinte também tem áudio
+    const P = K.parts[N.cur.kokoro];
+    const last = P.marks[P.marks.length - 1];
+    const nxt = last && nextPos({ b: last[0], s: last[1] });
+    URL.revokeObjectURL(N.cur.url); N.cur = null;
+    if (!nxt) { N.valid = false; S.playing = false; N.audio.pause(); updatePlayBtn(); savePos(); toast(t('done')); return; }
+    const f = !S.meta?.kokoroOff && kFind(nxt.b, nxt.s);
+    if (f) { kokoroPart(f.k, Math.max(0, f.t0 - 0.05), prefs.rate); return; }
+    // Acabou o trecho gerado: segue com a voz de antes.
+    S.b = nxt.b; S.s = nxt.s; N.valid = false; highlight(); savePosSoon();
+    toast('Acabou o trecho com a voz Kokoro. Sigo com a voz de antes.');
+    if (neuralId()) startNeural(); else { N.audio.pause(); startSpeaking(); }
     return;
   }
   if (N.cur) { URL.revokeObjectURL(N.cur.url); N.cur = null; }
@@ -459,12 +494,11 @@ function repeatSlow() {
 }
 // Kokoro: toca de novo só o trecho da frase no MP3, na velocidade lenta.
 function repeatKokoro(p) {
-  const parts = K.meta.parts;
-  for (let k = 0; k < parts.length; k++) for (const m of parts[k].marks) if (m[0] === p.b && m[1] === p.s) {
+  const f = kFind(p.b, p.s);
+  const m = f && K.parts[f.k].marks.find((x) => x[0] === p.b && x[1] === p.s);
+  if (m) {
     R.neural = true; R.kokoro = { t1: m[3] };
-    kokoroPart(k, Math.max(0, m[2] - 0.05), prefs.slow);
-    N.cur.marks = [{ b: p.b, s: p.s, t0: m[2], t1: m[3] }];
-    if (m[2] <= 0.3) { try { N.audio.currentTime = 0; } catch {} }
+    kokoroPart(f.k, Math.max(0, m[2] - 0.05), prefs.slow, [{ b: p.b, s: p.s, t0: m[2], t1: m[3] }]);
     return;
   }
   repeatSystem(prepareForSpeech(segs(p.b)[p.s]).trim(), R.gen);
@@ -730,8 +764,8 @@ async function openBook(id) {
   requestAnimationFrame(() => S.curSpan?.scrollIntoView({ block: 'center' }));
   updatePlayBtn(); updateSpeedBtn();
   meta.lastOpened = Date.now(); db.putMeta(meta);
-  K.id = null; K.meta = null;
-  if (meta.kokoro || KOKORO_LANGS.includes(meta.lang)) kokoroCheck(meta).then(() => { if (S.meta?.id === meta.id && kokoroOn() && !S.playing) toast('Voz Kokoro pronta neste livro.'); });
+  K.id = null; K.parts = [];
+  kLoad(meta).then(() => kSync(meta)).then((news) => { if (news && S.meta?.id === meta.id) toast(`Voz Kokoro pronta: ${news}`); }).catch((e) => console.warn(e));
   localStorage.setItem('leio:last', id);
 }
 async function closeBook() {
@@ -750,7 +784,7 @@ function showView(v) {
 async function renderLibrary() {
   let books = [];
   try { books = await db.listBooks(); } catch (e) { console.warn(e); }
-  for (const b of books) if (b.kokoro === 'enviado') kokoroCheck(b).then((st) => { if (st === 'pronto') toast(`Voz Kokoro pronta: ${b.title}`); if (st === 'erro') toast(`A voz Kokoro não ficou pronta: ${b.title}`); });
+  for (const b of books) if ((b.kjobs || []).some((j) => j.state === 'enviado')) kSync(b).then((news) => { if (news) toast(`Voz Kokoro pronta: ${b.title} (${news})`); }).catch(() => {});
   books.sort((a, b) => (b.lastOpened || b.addedAt) - (a.lastOpened || a.addedAt));
   const grid = $('#books');
   grid.replaceChildren();
@@ -821,108 +855,352 @@ function bookMenu(b) {
       if (!confirm(t('confirmDel'))) return;
       await db.deleteBook(b.id);
       localStorage.removeItem('leio:pos:' + b.id);
+      kForget((b.kjobs || []).map((j) => j.id));
       closeSheet(); renderLibrary();
     };
     body.append(p, kokoroSection(b), del);
   });
 }
 
-// ---------- Voz Kokoro: enviar o livro e ver se o áudio ficou pronto ----------
-// Confere no site se o áudio deste livro já existe. Guarda o resultado no livro.
-async function kokoroCheck(b) {
-  const base = `kokoro/livros/${b.id}/`;
-  try {
-    const r = await fetch(base + 'meta.json?t=' + Date.now(), { cache: 'no-store' });
-    if (r.ok) {
-      const m = await r.json();
-      if (S.meta?.id === b.id) { K.id = b.id; K.meta = m; }
-      if (b.kokoro !== 'pronto' || b.kokoroDur !== m.dur) { b.kokoro = 'pronto'; b.kokoroDur = m.dur; await db.putMeta(b); }
-      return 'pronto';
-    }
-    if (b.kokoro === 'enviado') {
-      const e = await fetch(base + 'erro.json?t=' + Date.now(), { cache: 'no-store' });
-      if (e.ok && (await e.json()).at * 1000 > (b.kokoroAt || 0) - 60000) { b.kokoro = 'erro'; await db.putMeta(b); return 'erro'; }
-    }
-  } catch (e) { console.warn(e); }
-  return b.kokoro || null;
-}
+// ---------- Voz Kokoro: mandar capítulos para o GitHub, baixar e guardar o áudio ----------
 const kokoroToken = () => localStorage.getItem('leio:gh') || '';
+const KCACHE = 'leio-kokoro-audio';
+const kKey = (job, f) => new URL(`./kokoro-audio/${job}/${f}`, location.href).href;
+const K_CHARS_MIN = 14.5 * 60;   // letras por minuto de áudio (a 1×)
+const K_RUN_PER_MIN = 0.6;       // minutos de máquina do GitHub por minuto de áudio (medido no repositório privado)
+const kMin = (chars) => Math.max(1, Math.round(chars / K_CHARS_MIN));
+const kDur = (sec) => { const m = Math.max(1, Math.round(sec / 60)); return m >= 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${m} min`; };
+const kMB = (bytes) => `${Math.max(1, Math.round(bytes / 1048576))} MB`;
 function b64utf8(str) {
   const bytes = new TextEncoder().encode(str);
   let bin = '';
   for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
   return btoa(bin);
 }
-// Manda as frases do livro (cortadas igual à tela) para o GitHub gerar o áudio.
-async function kokoroSend(b) {
+// Chamada à API do GitHub no repositório privado, com a chave guardada no iPhone.
+async function gh(path, { method = 'GET', body, raw = false } = {}) {
+  const tok = kokoroToken();
+  if (!tok) throw Object.assign(new Error('sem chave'), { code: 'auth' });
+  const r = await fetch(`https://api.github.com/repos/${VOZES_REPO}${path ? '/' + path : ''}`, {
+    method, cache: 'no-store', body: body ? JSON.stringify(body) : undefined,
+    headers: { Authorization: `Bearer ${tok}`, Accept: raw ? 'application/vnd.github.raw' : 'application/vnd.github+json', ...(body ? { 'Content-Type': 'application/json' } : {}) },
+  });
+  if (r.status === 401) throw Object.assign(new Error('github 401'), { code: 'auth', status: 401 });
+  return r;
+}
+function kPart(src, job, lang, p, url) {
+  const a = p.marks[0] || [0, 0], z = p.marks[p.marks.length - 1] || a;
+  return { src, job, lang, f: p.f, url, dur: p.dur, size: p.size || 0, marks: p.marks, first: { b: a[0], s: a[1] }, last: { b: z[0], s: z[1] } };
+}
+// Junta o áudio pronto do livro: os capítulos do repositório privado (o mais novo vence) e o livro antigo do público.
+async function kLoad(b) {
+  const parts = [];
+  const jobs = (b.kjobs || []).filter((j) => j.state === 'pronto' && j.meta).sort((x, y) => (y.at || 0) - (x.at || 0));
+  for (const j of jobs) for (const p of j.meta.parts) if (p.marks.length) parts.push(kPart('gh', j.id, j.meta.lang, p));
+  if (b.kokoro === 'pronto' || b.kokoro === 'enviado') {
+    try {
+      const r = await fetch(`kokoro/livros/${b.id}/meta.json?t=${Date.now()}`, { cache: 'no-store' });
+      if (r.ok) {
+        const m = await r.json();
+        for (const p of m.parts) if (p.marks.length) parts.push(kPart('pub', b.id, m.lang, p, new URL(`kokoro/livros/${b.id}/${p.f}`, location.href).href));
+        if (b.kokoro !== 'pronto' || b.kokoroDur !== m.dur) { b.kokoro = 'pronto'; b.kokoroDur = m.dur; await db.putMeta(b); }
+      }
+    } catch (e) { console.warn(e); }
+  }
+  if (S.meta?.id === b.id) { K.id = b.id; K.parts = parts; }
+  return parts;
+}
+// MP3 de uma parte: do iPhone se já foi guardado, senão baixa do GitHub e guarda.
+function kBlob(P) {
+  const key = kKey(P.job, P.f);
+  if (K.pending.has(key)) return K.pending.get(key);
+  const pr = (async () => {
+    const c = await caches.open(KCACHE);
+    const hit = await c.match(key);
+    if (hit) return new Blob([await hit.arrayBuffer()], { type: 'audio/mpeg' });
+    const r = await gh(`contents/pronto/${P.job}/${P.f}`, { raw: true });
+    if (!r.ok) throw Object.assign(new Error('github ' + r.status), { code: r.status === 404 || r.status === 403 ? 'auth' : 'net' });
+    const blob = new Blob([await r.arrayBuffer()], { type: 'audio/mpeg' });
+    await c.put(key, new Response(blob, { headers: { 'Content-Type': 'audio/mpeg' } }));
+    return blob;
+  })().finally(() => K.pending.delete(key));
+  K.pending.set(key, pr);
+  return pr;
+}
+// Enquanto toca, já guarda as duas partes seguintes (para continuar sem internet e com a tela bloqueada).
+function kPrefetch(k) { for (const j of [k + 1, k + 2]) { const P = K.parts[j]; if (P && P.src === 'gh') kBlob(P).catch(() => {}); } }
+async function kCachedCount(j) {
+  const c = await caches.open(KCACHE);
+  let n = 0;
+  for (const p of j.meta.parts) if (await c.match(kKey(j.id, p.f))) n++;
+  return n;
+}
+async function kForget(ids) {
+  if (!ids.length) return;
+  const c = await caches.open(KCACHE);
+  for (const req of await c.keys()) if (ids.some((id) => req.url.includes(`/kokoro-audio/${id}/`))) await c.delete(req);
+}
+// Baixa todas as partes de um capítulo pronto (só uma vez por vez).
+const KDL = new Map(); // job -> { done, total }
+async function kDownload(j) {
+  if (KDL.has(j.id)) return;
+  const st = { done: 0, total: j.meta.parts.length };
+  KDL.set(j.id, st);
+  try {
+    for (const p of j.meta.parts) { await kBlob(kPart('gh', j.id, j.meta.lang, p)); st.done++; }
+  } finally { KDL.delete(j.id); }
+}
+function kAutoDownload(b) {
+  for (const j of b.kjobs || []) if (j.state === 'pronto' && j.meta && (j.size || 0) <= 80 * 1048576) kDownload(j).catch((e) => console.warn(e));
+}
+let kListCache = { at: 0, names: [] };
+async function kList() {
+  if (Date.now() - kListCache.at < 60000) return kListCache.names;
+  const r = await gh('contents/pronto');
+  const names = r.ok ? (await r.json()).filter((e) => e.type === 'dir').map((e) => e.name) : [];
+  kListCache = { at: Date.now(), names };
+  return names;
+}
+async function kJobCheck(j) {
+  const r = await gh(`contents/pronto/${j.id}/meta.json`, { raw: true });
+  if (r.ok) {
+    const m = JSON.parse(await r.text());
+    Object.assign(j, { state: 'pronto', meta: m, dur: m.dur, size: m.parts.reduce((a, p) => a + (p.size || 0), 0), voice: j.voice || m.voice, label: j.label || m.label, at: j.at || m.at * 1000 });
+    return 'pronto';
+  }
+  if (r.status === 404) {
+    const e = await gh(`contents/erro/${j.id}.json`, { raw: true });
+    if (e.ok) { j.state = 'erro'; return 'erro'; }
+  }
+  return j.state;
+}
+// Confere no GitHub o que ficou pronto. Também acha áudio deste livro que o app ainda não conhecia.
+async function kSync(b) {
+  if (!kokoroToken() || !KOKORO_LANGS.includes(b.lang)) return null;
+  const news = [];
+  let changed = false;
+  try {
+    for (const name of await kList()) if (name.startsWith(b.id + '--') && !(b.kjobs || []).some((j) => j.id === name)) { b.kjobs = [...(b.kjobs || []), { id: name, state: 'enviado', at: 0 }]; changed = true; }
+  } catch (e) { console.warn(e); }
+  for (const j of b.kjobs || []) if (j.state === 'enviado') {
+    try { const st = await kJobCheck(j); if (st !== 'enviado') { changed = true; if (st === 'pronto') news.push(j.label || kVoiceName(j.voice)); } } catch (e) { console.warn(e); }
+  }
+  if (b.kokoro === 'enviado' && (b.kjobs || []).some((j) => j.state === 'pronto')) { b.kokoro = null; changed = true; } // envio antigo que travou
+  if (changed) { await db.putMeta(b); if (S.meta?.id === b.id) { Object.assign(S.meta, b); await kLoad(S.meta); } kAutoDownload(b); }
+  return news.length ? news.join(', ') : null;
+}
+// Progresso no GitHub (só aparece se a chave também puder ler o Actions).
+async function kProgress(j) {
+  try {
+    const r = await gh('actions/runs?per_page=10');
+    if (!r.ok) return null;
+    const runs = (await r.json()).workflow_runs.filter((x) => Date.parse(x.created_at) >= (j.at || 0) - 120000 && x.conclusion !== 'cancelled');
+    const run = runs[runs.length - 1];
+    if (!run) return null;
+    if (run.status !== 'in_progress') return run.status === 'completed' ? 'terminando' : 'na fila do GitHub';
+    const jr = await gh(`actions/runs/${run.id}/jobs?per_page=50`);
+    if (!jr.ok) return 'gerando';
+    const jobs = (await jr.json()).jobs.filter((x) => x.name.startsWith('gerar'));
+    if (!jobs.length) return 'começando';
+    const done = jobs.filter((x) => x.status === 'completed').length;
+    return done === jobs.length ? 'juntando o áudio' : `gerando: ${done} de ${jobs.length} partes prontas`;
+  } catch { return null; }
+}
+// Divide o livro em capítulos pelo sumário (ou em partes de ~25 min, quando não há sumário).
+function kChapters(content) {
+  const blocks = content.blocks, n = blocks.length;
+  const size = (a, z) => { let c = 0; for (let i = a; i < z; i++) c += blocks[i].x.length; return c; };
+  const toc = (content.toc || []).filter((e) => !e.page && Number.isFinite(e.b) && e.b < n).sort((a, b) => a.b - b.b || (a.d || 0) - (b.d || 0));
+  let out = [];
+  if (toc.length >= 2) {
+    let parent = '';
+    const starts = [];
+    for (const e of toc) {
+      const lab = (e.label || '').trim() || `#${starts.length + 1}`;
+      if (!e.d) parent = lab;
+      const label = e.d && parent && lab.length <= 14 ? `${parent} · ${lab}` : lab;
+      if (starts.length && starts[starts.length - 1].b === e.b) { starts[starts.length - 1].label = label; continue; }
+      starts.push({ b: e.b, label });
+    }
+    if (starts[0].b > 0) starts.unshift({ b: 0, label: 'Início' });
+    out = starts.map((x, i) => ({ from: x.b, to: i + 1 < starts.length ? starts[i + 1].b : n, label: x.label }));
+  } else {
+    let a = 0, c = 0;
+    for (let i = 0; i < n; i++) { c += blocks[i].x.length; if (c >= 20000 || i === n - 1) { out.push({ from: a, to: i + 1, label: `Parte ${out.length + 1}` }); a = i + 1; c = 0; } }
+  }
+  const merged = [];
+  for (const ch of out) {
+    ch.chars = size(ch.from, ch.to);
+    const prev = merged[merged.length - 1];
+    if (prev && prev.chars < 1500) { prev.to = ch.to; prev.chars += ch.chars; prev.label = ch.label; } // títulos e epígrafes vão junto com o capítulo seguinte
+    else if (ch.chars > 0) merged.push(ch);
+  }
+  return merged;
+}
+async function kSend(b, voice, ch) {
   const content = await db.getContent(b.id);
   if (!content) throw new Error('sem livro');
-  const blocks = content.blocks.map((bl) => ({ h: bl.t === 'h' ? 1 : 0, s: splitSentences(bl.x, b.lang).map((x) => prepareForSpeech(x).trim()) }));
-  const body = JSON.stringify({ v: 1, lang: b.lang, blocks });
-  const api = `https://api.github.com/repos/${KOKORO_REPO}/contents/kokoro/fila/${b.id}.json`;
-  const headers = { Authorization: `Bearer ${kokoroToken()}`, Accept: 'application/vnd.github+json' };
-  let sha;
-  const old = await fetch(api, { headers, cache: 'no-store' });
-  if (old.ok) sha = (await old.json()).sha;
-  const r = await fetch(api, { method: 'PUT', headers, body: JSON.stringify({ message: 'Leio: livro para a voz Kokoro', content: b64utf8(body), sha }) });
-  if (!r.ok) { const err = new Error('github ' + r.status); err.status = r.status; throw err; }
-  b.kokoro = 'enviado'; b.kokoroAt = Date.now(); b.kokoroOff = false; await db.putMeta(b);
+  const blocks = content.blocks.slice(ch.from, ch.to).map((bl) => ({ h: bl.t === 'h' ? 1 : 0, s: splitSentences(bl.x, b.lang).map((x) => prepareForSpeech(x).trim()) }));
+  const id = `${b.id}--${ch.from}-${voice.slice(3)}-${Date.now().toString(36)}`;
+  const job = { v: 2, book: b.id, lang: b.lang, voice, label: ch.label, b0: ch.from, blocks };
+  const r = await gh(`contents/fila/${id}.json`, { method: 'PUT', body: { message: `Leio: ${ch.label} com a voz ${kVoiceName(voice)}`, content: b64utf8(JSON.stringify(job)) } });
+  if (!r.ok) throw Object.assign(new Error('github ' + r.status), { status: r.status, code: [403, 404].includes(r.status) ? 'auth' : 'net' });
+  b.kjobs = [...(b.kjobs || []), { id, voice, label: ch.label, from: ch.from, to: ch.to, chars: ch.chars, state: 'enviado', at: Date.now() }];
+  b.kokoroOff = false;
+  await db.putMeta(b);
+  if (S.meta?.id === b.id) Object.assign(S.meta, { kjobs: b.kjobs, kokoroOff: false });
 }
-function kokoroSection(b) {
-  const wrap = document.createElement('div');
-  const info = document.createElement('p'); info.className = 'hint';
-  const btn = document.createElement('button'); btn.className = 'btn'; btn.style.marginTop = '8px';
-  const btn2 = document.createElement('button'); btn2.className = 'btn ghost'; btn2.style.marginTop = '8px'; btn2.hidden = true;
-  const tokWrap = document.createElement('div'); tokWrap.hidden = true; tokWrap.style.marginTop = '8px';
-  const tok = document.createElement('input'); tok.type = 'password'; tok.placeholder = 'github_pat_...'; tok.autocomplete = 'off'; tok.className = 'tok';
-  const tokHint = document.createElement('p'); tokHint.className = 'hint';
-  tokHint.textContent = 'Cole aqui a chave do GitHub (só precisa uma vez). Ela fica guardada só neste iPhone e serve só para enviar livros.';
-  tokWrap.append(tok, tokHint);
-  const dur = (sec) => { const m = Math.round(sec / 60); return m >= 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${m} min`; };
+// Campo da chave do GitHub (Ajustes e painel da voz Kokoro).
+function kTokenField(onSaved) {
+  const w = document.createElement('div');
   const show = () => {
-    btn2.hidden = true; btn.disabled = false;
-    if (!KOKORO_LANGS.includes(b.lang)) { info.textContent = 'Por enquanto a voz Kokoro é só para livros em português e inglês.'; btn.hidden = true; return; }
-    btn.hidden = false;
-    if (b.kokoro === 'pronto') {
-      info.textContent = `Pronta (${dur(b.kokoroDur || 0)} de áudio). ${b.kokoroOff ? 'Desligada neste livro.' : 'O livro toca com a voz Kokoro, também com a tela bloqueada. Precisa de internet para tocar.'}`;
-      btn.textContent = b.kokoroOff ? 'Usar a voz Kokoro' : 'Voltar para a voz de antes';
-      btn.onclick = async () => { b.kokoroOff = !b.kokoroOff; await db.putMeta(b); if (S.meta?.id === b.id) { S.meta.kokoroOff = b.kokoroOff; restartIfPlaying(); } show(); };
+    w.replaceChildren();
+    const info = document.createElement('p'); info.className = 'hint'; info.style.marginTop = '0';
+    if (kokoroToken()) {
+      info.textContent = 'Chave guardada só neste iPhone.';
+      const row = document.createElement('div'); row.className = 'row-between'; row.style.marginTop = '8px';
+      const test = document.createElement('button'); test.className = 'btn ghost small'; test.textContent = 'Testar a chave';
+      test.onclick = async () => {
+        test.disabled = true;
+        try { const r = await gh(''); toast(r.ok ? 'Chave aceita: ela abre o leio-vozes.' : 'A chave não abre o repositório leio-vozes. Confira o acesso dela no GitHub.'); }
+        catch (e) { toast(e.code === 'auth' ? 'A chave não foi aceita pelo GitHub. Cole de novo.' : 'Sem internet para testar agora.'); }
+        test.disabled = false;
+      };
+      const change = document.createElement('button'); change.className = 'btn ghost small'; change.textContent = 'Trocar a chave';
+      change.onclick = () => { if (!confirm('Apagar a chave guardada e colar outra?')) return; localStorage.removeItem('leio:gh'); show(); };
+      row.append(test, change);
+      w.append(info, row);
       return;
     }
-    if (b.kokoro === 'enviado') {
-      const mins = Math.round((Date.now() - (b.kokoroAt || 0)) / 60000);
-      info.textContent = `Gerando o áudio no GitHub (enviado há ${mins} min). Um livro inteiro costuma levar de 10 a 40 minutos. Pode fechar o app.`;
-      btn.textContent = 'Ver se já ficou pronto';
-      btn.onclick = async () => { btn.disabled = true; await kokoroCheck(b); show(); };
-      return;
-    }
-    info.textContent = b.kokoro === 'erro'
-      ? 'A geração do áudio falhou. Pode tentar de novo.'
-      : 'Gera o áudio do livro inteiro com a voz Kokoro, no GitHub. Depois o Leio só toca o MP3, também com a tela bloqueada.';
-    btn.textContent = b.kokoro === 'erro' ? 'Tentar de novo' : 'Gerar voz Kokoro';
-    btn.onclick = async () => {
-      if (!kokoroToken()) {
-        if (tokWrap.hidden) { tokWrap.hidden = false; tok.focus(); return; }
-        const v = tok.value.trim();
-        if (!v) { tok.focus(); return; }
-        localStorage.setItem('leio:gh', v);
+    info.textContent = 'Cole aqui a chave do GitHub que abre o repositório leio-vozes (só precisa uma vez). Ela fica guardada só neste iPhone.';
+    const tok = document.createElement('input'); tok.type = 'password'; tok.placeholder = 'github_pat_...'; tok.autocomplete = 'off'; tok.className = 'tok'; tok.style.marginTop = '8px';
+    const save = document.createElement('button'); save.className = 'btn'; save.style.marginTop = '8px'; save.textContent = 'Guardar a chave';
+    save.onclick = async () => {
+      const v = tok.value.trim();
+      if (!v) { tok.focus(); return; }
+      localStorage.setItem('leio:gh', v);
+      save.disabled = true;
+      try {
+        const r = await gh('');
+        if (!r.ok) { toast('A chave foi guardada, mas não abre o repositório leio-vozes. Confira o acesso dela no GitHub.'); }
+        else toast('Chave guardada e aceita.');
+      } catch (e) {
+        if (e.code === 'auth') { localStorage.removeItem('leio:gh'); toast('O GitHub não aceitou essa chave. Confira e cole de novo.'); save.disabled = false; return; }
+        toast('Chave guardada. Não deu para testar agora (sem internet).');
       }
-      btn.disabled = true; info.textContent = 'Enviando o livro…';
-      try { await kokoroSend(b); tokWrap.hidden = true; }
-      catch (e) {
-        console.error(e); noteError('kokoro envio: ' + e.message);
-        if (e.status === 401 || e.status === 403 || e.status === 404) { localStorage.removeItem('leio:gh'); tok.value = ''; tokWrap.hidden = false; toast('A chave do GitHub não foi aceita. Confira e cole de novo.'); }
-        else toast('Não deu para enviar. Confira a internet e tente de novo.');
-      }
-      show();
+      show(); onSaved?.();
     };
+    w.append(info, tok, save);
   };
   show();
-  if (b.kokoro !== 'pronto' && KOKORO_LANGS.includes(b.lang)) kokoroCheck(b).then(show);
+  return w;
+}
+// Painel da voz Kokoro de um livro: capítulos prontos, gerando, e o botão para gerar um capítulo.
+function kokoroSection(b) {
+  const f = document.createElement('div'); f.className = 'field kokoro'; f.style.marginTop = '18px';
   const lbl = document.createElement('div'); lbl.className = 'lbl'; lbl.textContent = 'Voz Kokoro';
-  const f = document.createElement('div'); f.className = 'field'; f.style.marginTop = '18px';
-  const code = document.createElement('p'); code.className = 'hint'; code.style.opacity = '.6'; code.textContent = `Código do livro: ${b.id}`;
-  f.append(lbl, info, tokWrap, btn, btn2, code);
+  const body = document.createElement('div');
+  f.append(lbl, body);
+  if (!KOKORO_LANGS.includes(b.lang)) {
+    const p = document.createElement('p'); p.className = 'hint'; p.textContent = 'Por enquanto a voz Kokoro é só para livros em português e inglês.';
+    body.append(p); return f;
+  }
+  let chapters = null, pickVoice = (KVOICES[b.lang] || [])[0]?.[0], pickCh = null, timer = null, sending = false;
+  const voices = KVOICES[b.lang] || [];
+  const ago = (at) => { const m = Math.round((Date.now() - at) / 60000); return m < 1 ? 'agora' : m < 60 ? `há ${m} min` : `há ${Math.floor(m / 60)} h ${m % 60} min`; };
+  const row = (title, sub, ...btns) => {
+    const r = document.createElement('div'); r.className = 'kjob';
+    const t1 = document.createElement('div'); t1.className = 'kt';
+    const b1 = document.createElement('b'); b1.textContent = title;
+    const s1 = document.createElement('small'); s1.textContent = sub;
+    t1.append(b1, s1); r.append(t1, ...btns);
+    return { r, s1 };
+  };
+  const smallBtn = (txt, fn, ghost = true) => { const x = document.createElement('button'); x.className = `btn small${ghost ? ' ghost' : ''}`; x.textContent = txt; x.onclick = fn; return x; };
+  const render = async () => {
+    if (!chapters) { const c = await db.getContent(b.id); chapters = c ? kChapters(c) : []; const at = S.meta?.id === b.id ? S.b : (b.pos?.b || 0); pickCh = Math.max(0, chapters.findIndex((ch) => at >= ch.from && at < ch.to)); }
+    body.replaceChildren();
+    const jobs = (b.kjobs || []).slice().sort((x, y) => (x.from ?? x.meta?.b0 ?? 0) - (y.from ?? y.meta?.b0 ?? 0));
+    const ready = jobs.filter((j) => j.state === 'pronto');
+    for (const j of jobs) {
+      const name = j.label || '(capítulo)';
+      const voice = kVoiceName(j.voice);
+      if (j.state === 'pronto') {
+        const dl = KDL.get(j.id);
+        const { r, s1 } = row(name, `${voice} · ${kDur(j.dur || 0)} · ${dl ? `baixando ${dl.done} de ${dl.total}` : 'conferindo…'}`,
+          smallBtn('Apagar', async () => { if (!confirm(`Apagar do iPhone o áudio de "${name}" (${voice})?`)) return; b.kjobs = b.kjobs.filter((x) => x.id !== j.id); await db.putMeta(b); if (S.meta?.id === b.id) { S.meta.kjobs = b.kjobs; await kLoad(S.meta); } await kForget([j.id]); render(); }));
+        body.append(r);
+        if (!dl) kCachedCount(j).then((n) => {
+          if (n >= j.meta.parts.length) s1.textContent = `${voice} · ${kDur(j.dur || 0)} · guardado no iPhone`;
+          else { s1.textContent = `${voice} · ${kDur(j.dur || 0)} · ${n ? `${n} de ${j.meta.parts.length} partes guardadas` : 'toca pela internet'}`; r.insertBefore(smallBtn(`Baixar ${kMB(j.size || 0)}`, () => { kDownload(j).finally(render); setTimeout(render, 300); }, false), r.lastChild); }
+        });
+      } else if (j.state === 'erro') {
+        body.append(row(name, `${voice} · a geração falhou`,
+          smallBtn('Apagar', async () => { b.kjobs = b.kjobs.filter((x) => x.id !== j.id); await db.putMeta(b); render(); })).r);
+      } else {
+        const { r, s1 } = row(name, `${voice} · gerando no GitHub (enviado ${ago(j.at || Date.now())})`);
+        body.append(r);
+        kProgress(j).then((p) => { if (p) s1.textContent = `${voice} · ${p} (enviado ${ago(j.at || Date.now())})`; });
+      }
+    }
+    if (b.kokoro === 'pronto') body.append(row('Livro inteiro (versão antiga)', `${kDur(b.kokoroDur || 0)} · toca pela internet`).r);
+    if (ready.length || b.kokoro === 'pronto') {
+      const tg = smallBtn(b.kokoroOff ? 'Usar a voz Kokoro neste livro' : 'Voltar para a voz de antes', async () => { b.kokoroOff = !b.kokoroOff; await db.putMeta(b); if (S.meta?.id === b.id) { S.meta.kokoroOff = b.kokoroOff; restartIfPlaying(); } render(); });
+      tg.style.marginTop = '8px';
+      body.append(tg);
+    }
+    // Gerar um capítulo novo
+    const g = document.createElement('div'); g.className = 'kgen';
+    const vs = document.createElement('select');
+    for (const [id, nm] of voices) vs.append(new Option(`${nm}${id[1] === 'm' ? ' (masculina)' : ' (feminina)'}`, id, false, id === pickVoice));
+    vs.onchange = () => { pickVoice = vs.value; upd(); };
+    const cs = document.createElement('select'); cs.style.marginTop = '8px';
+    chapters.forEach((ch, i) => {
+      const has = jobs.filter((j) => j.state !== 'erro' && j.from === ch.from).map((j) => kVoiceName(j.voice));
+      cs.append(new Option(`${ch.label} · ~${kMin(ch.chars)} min${has.length ? ' · já tem ' + has.join(', ') : ''}`, String(i), false, i === pickCh));
+    });
+    const whole = { from: 0, to: S.meta?.id === b.id ? S.blocks.length : chapters.length ? chapters[chapters.length - 1].to : 0, label: 'Livro inteiro', chars: chapters.reduce((a, c) => a + c.chars, 0) };
+    cs.append(new Option(`Livro inteiro · ~${kDur(whole.chars / 14.5)}`, 'all', false, pickCh === 'all'));
+    cs.onchange = () => { pickCh = cs.value === 'all' ? 'all' : +cs.value; upd(); };
+    const est = document.createElement('p'); est.className = 'hint';
+    const go = document.createElement('button'); go.className = 'btn'; go.style.marginTop = '8px';
+    const tokBox = document.createElement('div'); tokBox.style.marginTop = '8px';
+    const sel = () => (pickCh === 'all' ? whole : chapters[pickCh]);
+    const upd = () => {
+      const ch = sel();
+      go.textContent = `Gerar com ${pickVoice?.[1] === 'm' ? 'o' : 'a'} ${kVoiceName(pickVoice)}`;
+      go.disabled = sending || !ch || !kokoroToken();
+      if (!ch) { est.textContent = 'Este livro não tem texto para gerar.'; return; }
+      const min = kMin(ch.chars), run = Math.ceil(min * K_RUN_PER_MIN) + 3;
+      est.textContent = `Uns ${kDur(min * 60)} de áudio. O GitHub gasta uns ${run} dos 2.000 minutos grátis do mês, e fica pronto em uns ${Math.max(3, Math.ceil(run / Math.max(1, Math.ceil(min / 85))) )} min. Pode fechar o app enquanto isso.`
+        + (pickCh === 'all' && run > 400 ? ' Atenção: o livro inteiro usa uma parte grande dos minutos do mês. Gerar capítulo por capítulo sai mais leve.' : '');
+    };
+    go.onclick = async () => {
+      const ch = sel();
+      if (!ch || sending) return;
+      sending = true; upd(); go.textContent = 'Enviando…';
+      try { await kSend(b, pickVoice, ch); toast(`Enviado: ${ch.label}. Aviso aqui quando ficar pronto.`); kListCache.at = 0; }
+      catch (e) {
+        console.error(e); noteError('kokoro envio: ' + e.message);
+        toast(e.code === 'auth' ? 'A chave do GitHub não abriu o repositório leio-vozes. Confira a chave nos Ajustes.' : 'Não deu para enviar. Confira a internet e tente de novo.');
+      }
+      sending = false; render();
+    };
+    g.append(vs, cs, est);
+    if (!kokoroToken()) tokBox.append(kTokenField(() => render()));
+    g.append(tokBox, go);
+    const glbl = document.createElement('div'); glbl.className = 'lbl'; glbl.style.marginTop = '14px'; glbl.textContent = 'Gerar áudio de um capítulo';
+    body.append(glbl, g);
+    upd();
+  };
+  render();
+  // Enquanto o painel está aberto, confere o GitHub a cada 20 s se há algo gerando.
+  kSync(b).then((news) => { if (news) toast(`Voz Kokoro pronta: ${news}`); render(); }).catch(() => {});
+  timer = setInterval(async () => {
+    if (!f.isConnected) { clearInterval(timer); return; }
+    if ((b.kjobs || []).some((j) => j.state === 'enviado')) { const news = await kSync(b).catch(() => null); if (news) toast(`Voz Kokoro pronta: ${news}`); }
+    if (f.isConnected && !sending && !f.contains(document.activeElement)) render();
+  }, 20000);
   return f;
 }
 
@@ -1199,6 +1477,7 @@ function openSettings(inReader) {
     row.append(count, sample);
     voiceWrap.append(vs, row);
     body.append(field(t('voice'), voiceWrap));
+    body.append(field('Voz Kokoro: chave do GitHub', kTokenField()));
     const nat = document.createElement('div'); nat.id = 'natList'; nat.className = 'nat-list';
     const natHint = document.createElement('p'); natHint.className = 'hint'; natHint.textContent = t('naturalHint');
     const natWrap = document.createElement('div'); natWrap.append(natHint, nat);
@@ -1249,7 +1528,7 @@ function updatePlayBtn() {
 
 function openToc() {
   openSheet(t('contents'), (body) => {
-    if (!S.toc.length) { const p = document.createElement('p'); p.className = 'empty'; p.textContent = t('noToc'); body.append(p); return; }
+    if (!S.toc.length) { const p = document.createElement('p'); p.className = 'empty'; p.textContent = t('noToc'); body.append(p); if (KOKORO_LANGS.includes(S.meta.lang)) body.append(kokoroSection(S.meta)); return; }
     const list = document.createElement('div'); list.className = 'toc';
     let curIdx = -1;
     S.toc.forEach((e, i) => { if (e.b <= S.b) curIdx = i; });
@@ -1261,6 +1540,7 @@ function openToc() {
       list.append(a);
     });
     body.append(list);
+    if (KOKORO_LANGS.includes(S.meta.lang)) body.append(kokoroSection(S.meta));
     requestAnimationFrame(() => list.querySelector('.on')?.scrollIntoView({ block: 'center' }));
   });
 }
@@ -1332,4 +1612,4 @@ if ('serviceWorker' in navigator) {
 }
 
 // Para testes automáticos.
-window.__leio = { S, prefs, voicesFor, importFile, openBook, play, pause, jump, splitSentences, repeatSlow, neural, N };
+window.__leio = { S, K, kFind, kSync, kChapters, prefs, voicesFor, importFile, openBook, play, pause, jump, splitSentences, repeatSlow, neural, N };

@@ -162,3 +162,9 @@ select, input.tok { width: 100%; font: inherit; font-size: 16px; padding: 11px 1
 
 /* Repetir a frase devagar */
 #slowBtn.on { color: var(--accent); background: var(--line); }
+/* Voz Kokoro: capítulos gerados */
+.kjob { display: flex; align-items: center; gap: 8px; padding: 10px 0; border-bottom: 1px solid var(--line); }
+.kjob .kt { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.kjob .kt b { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.kjob .kt small { color: var(--muted); font-size: 13px; }
+.kgen .btn:not(.small) { width: 100%; }

@@ -10,15 +10,16 @@ Leitor pessoal de livros em voz alta para o iPhone (app web instalável).
 - Lembra onde você parou em cada livro.
 - Funciona **sem internet** depois da primeira abertura. Os livros ficam guardados só no aparelho.
 
-## Voz Kokoro (português e inglês)
-A mesma voz do app de inglês. O livro não é lido pelo iPhone: o GitHub gera o áudio inteiro antes, de graça, e o Leio só toca o MP3, também com a tela bloqueada.
-1. Na biblioteca, toque nos três pontinhos do livro › **Gerar voz Kokoro**.
+## Voz Kokoro (Dora e Alex em português, Heart em inglês)
+O iPhone não lê o livro: o GitHub gera o áudio de um capítulo por vez, num repositório **privado** (leio-vozes), e o Leio baixa o MP3 e guarda no aparelho. Toca sem internet e com a tela bloqueada.
+1. Abra o livro e toque em **Capítulos** (ou nos três pontinhos do livro). Lá embaixo fica **Voz Kokoro**.
 2. Na primeira vez, cole a chave do GitHub (veja abaixo).
-3. Espere o áudio ficar pronto (de 10 a 40 minutos para um livro inteiro). Pode fechar o app.
+3. Escolha a voz e o capítulo e toque em **Gerar**. Fica pronto em alguns minutos; pode fechar o app.
+4. Quando o áudio está pronto, o Leio usa a voz Kokoro nesse trecho e volta para a voz de antes onde não há áudio.
 
-A chave: no GitHub, Settings › Developer settings › Personal access tokens › Fine-grained tokens › Generate new token. Em Repository access escolha só **LEIO**; em Permissions › Repository permissions › **Contents: Read and write**. Copie a chave e cole no Leio.
+Custo: repositório privado tem 2.000 minutos grátis de GitHub por mês. Cada minuto de áudio gasta perto de meio minuto disso, por isso o Leio gera por capítulo.
 
-Atenção: este repositório é público. O texto enviado e o áudio gerado ficam públicos no GitHub.
+A chave: no GitHub, Settings › Developer settings › Personal access tokens › Fine-grained tokens › Generate new token. Em Repository access escolha só **leio-vozes**; em Repository permissions, **Contents: Read and write** (e, se quiser ver o progresso, **Actions: Read-only**). Copie a chave e cole no Leio, em Ajustes. Ela fica guardada só no iPhone.
 
 ## Instalar no iPhone
 1. Abra https://carlosdesousancopy.github.io/LEIO/ no **Safari**.
